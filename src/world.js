@@ -20,8 +20,61 @@ export function crestY(s) {
   if (s > 0 && s < SUMMIT_S) y += 5 * Math.sin(s * 0.03) * Math.sin((s / SUMMIT_S) * Math.PI);
   return y;
 }
-export function crestW(s) { // half-width of the walkable snow crest (knife edge!)
-  return 0.42 + 0.3 * (0.5 + 0.5 * Math.sin(s * 0.033 + 0.7)) + 0.35 * Math.max(0, Math.sin(s * 0.011 - 1.0)) * smooth(SUMMIT_S - 40, SUMMIT_S, s) + 0.6 * smooth(SUMMIT_S - 8, SUMMIT_S, s) * (1 - smooth(SUMMIT_S, SUMMIT_S + 8, s));
+export function crestW(s) { // half-width of the walkable snow crest (trench + wind-carved berms)
+  return 1.02 + 0.26 * (0.5 + 0.5 * Math.sin(s * 0.033 + 0.7)) + 0.3 * Math.max(0, Math.sin(s * 0.011 - 1.0)) * smooth(SUMMIT_S - 40, SUMMIT_S, s) + 0.6 * smooth(SUMMIT_S - 8, SUMMIT_S, s) * (1 - smooth(SUMMIT_S, SUMMIT_S + 8, s));
+}
+// lateral offset of the trodden boot trench from the crest line
+export function trenchC(s) { return 0.1 * Math.sin(s * 0.23) + 0.06 * Math.sin(s * 0.61 + 1.0); }
+
+// ---------- sculpted crest micro-relief (shared by geometry, feet and camera) ----------
+function hash2(x, y) { let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263); h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; return (h >>> 0) / 4294967296; }
+const WR = [0, 0];
+function worley(x, y) { // F1, F2 of a jittered grid
+  const xi = Math.floor(x), yi = Math.floor(y); let d1 = 9, d2 = 9;
+  for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+    const cx = xi + i, cy = yi + j;
+    const px = cx + 0.12 + 0.76 * hash2(cx, cy), py = cy + 0.12 + 0.76 * hash2(cx + 91, cy - 37);
+    const d = (px - x) * (px - x) + (py - y) * (py - y);
+    if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+  }
+  WR[0] = Math.sqrt(d1); WR[1] = Math.sqrt(d2); return WR;
+}
+export const BOOT = 0.37;
+export function crestDetail(d, s, w) {
+  const a = Math.abs(d);
+  const fade = 1 - smooth(w + 0.15, w + 0.85, a);
+  if (fade <= 0) return 0;
+  const tc = trenchC(s), e = d - tc, ae = Math.abs(e), side = e >= 0 ? 1 : -1;
+  const tw = 0.27 + 0.05 * noise2(s * 0.4, 3.0);
+  const bermM = smooth(tw * 0.7, tw * 1.35, ae);
+  // trench + berms
+  let y = -0.16 * (1 - smooth(tw * 0.45, tw * 1.3, ae));
+  const bh = 0.17 + 0.17 * (0.5 + 0.5 * fbm2(s * 0.33 + side * 11, side * 3, 3));
+  const bc = tw + 0.3 + 0.1 * noise2(s * 0.45, side * 5);
+  const q = (ae - bc) / (ae < bc ? 0.26 : 0.42);
+  y += bh * Math.exp(-q * q);
+  // wind-carved chunks: worley plateaus with cracks + small broken clods
+  let f = worley(d * 3.3 + side * 3.1, s * 2.5);
+  const c1 = smooth(0.0, 0.32, f[1] - f[0]) * (0.6 + 0.4 * (1 - f[0]));
+  f = worley(d * 7.0 + 7.7, s * 6.0 - 3.3);
+  const c2 = smooth(0.0, 0.26, f[1] - f[0]);
+  y += (0.13 * c1 + 0.03 * c2) * (0.3 + 0.7 * bermM);
+  // churned boot holes along the trench (alternating feet, crampon-chewed rims)
+  const tm = 1 - bermM;
+  if (tm > 0.01) {
+    const i0 = Math.floor(s / BOOT);
+    let hole = 0;
+    for (let i = i0 - 1; i <= i0 + 1; i++) {
+      const si = i * BOOT + (hash2(i, 7) - 0.5) * 0.08;
+      const li = trenchC(si) + ((i & 1) ? 0.1 : -0.1) + (hash2(i, 13) - 0.5) * 0.05;
+      const du = (d - li) / (0.095 + 0.02 * hash2(i, 5)), dv = (s - si) / 0.17;
+      const r = Math.sqrt(du * du + dv * dv) + 0.22 * noise2(d * 8, s * 8);
+      hole = Math.min(hole, -(0.05 + 0.04 * hash2(i, 3)) * (1 - smooth(0.55, 1.08, r)) + 0.02 * Math.exp(-((r - 1.2) * (r - 1.2)) / 0.04));
+    }
+    y += hole * tm;
+  }
+  y += 0.014 * noise2(d * 7, s * 6);
+  return y * fade;
 }
 export function altitudeAt(s) { return BASE_ALT + clamp(crestY(s) / RISE, -1, 1) * (SUMMIT_ALT - BASE_ALT); }
 export function pathYaw(s) { return Math.atan2(-crestDX(s), 1); }
@@ -36,7 +89,7 @@ export function valleyH(x, z) {
     const wx = x + 1100 * fbm2(x * 0.00022 + 5.2, z * 0.00022, 3), wz = z + 1100 * fbm2(x * 0.00022, z * 0.00022 - 3.7, 3);
     const rr = ridged2(wx * 0.00032 + 3.1, wz * 0.00032 - 1.7, 7);
     const big = 0.5 + 0.5 * fbm2(x * 0.00011 + 1.3, z * 0.00011, 3);
-    y += ring * (350 + 2300 * Math.pow(rr, 1.15) * (0.4 + 0.85 * big)) + smooth(7000, 18000, r) * 900 * (0.5 + 0.5 * fbm2(x * 0.0002, z * 0.0002, 3));
+    y += ring * (250 + 900 * Math.pow(rr, 1.6) * (0.4 + 0.85 * big));
   }
   y += smooth(1400, 3200, r) * 220 * (0.5 + 0.5 * fbm2(x * 0.0012, z * 0.0012, 4));
   return y;
@@ -60,12 +113,15 @@ export function ridgeH(x, z) {
     y += smooth(1.5, 22, u) * Math.min(u * 0.09, 16) * (rib - 0.5) * 2.2;
     y += smooth(3, 40, u) * Math.min(u * 0.05, 9) * (ridged2(x * 0.06, s * 0.06 + side, 3) - 0.5) * 2;
   }
-  y += 0.035 * noise2(x * 1.7, s * 1.1) + 0.05 * noise2(x * 0.3, s * 0.21);
+  y += (0.035 * noise2(x * 1.7, s * 1.1) + 0.05 * noise2(x * 0.3, s * 0.21)) * smooth(w, w + 1.5, a);
+  y += crestDetail(d, s, w);
   return crestY(s) + y;
 }
 
 export function heightAt(x, z) {
-  const r = ridgeH(x, z), v = valleyH(x, z);
+  const r = ridgeH(x, z);
+  if (r > -650 && Math.abs(x - crestX(-z)) < 120) return r; // the valley is far below the crest band
+  const v = valleyH(x, z);
   const k = 60; // smooth max so the ridge foot melts into the glacier
   const h = clamp(0.5 + 0.5 * (r - v) / k, 0, 1);
   return v + (r - v) * h + k * h * (1 - h) * 0.5;

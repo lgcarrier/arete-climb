@@ -1,8 +1,8 @@
 // ARÊTE — first-person knife-edge ridge climb. Fixed 120 Hz simulation, spring camera, autopilot showcase.
 import * as THREE from 'three';
-import { heightAt, crestX, crestW, crestY, pathYaw, altitudeAt, SUMMIT_S, SUMMIT_ALT, BASE_ALT } from './world.js';
-import { buildWorld, Footprints } from './terrain.js';
-import { makeSkyMaterial, shared, SUN_DIR } from './shaders.js';
+import { heightAt, crestX, crestW, crestY, pathYaw, altitudeAt, trenchC, SUMMIT_S, SUMMIT_ALT, BASE_ALT } from './world.js';
+import { buildWorld } from './terrain.js';
+import { makeSkyMaterial, shared, SUN_DIR, loadTextures } from './shaders.js';
 import { Body } from './body.js';
 import { Weather } from './effects.js';
 import { Post } from './post.js';
@@ -50,26 +50,29 @@ scene.add(sky);
 // image-based ambient from the same sky (blue shadows, metal reflections)
 {
   const envScene = new THREE.Scene();
-  const envSky = new THREE.Mesh(new THREE.SphereGeometry(100, 48, 24), makeSkyMaterial());
+  const envSky = new THREE.Mesh(new THREE.SphereGeometry(100, 48, 24), makeSkyMaterial(false));
   envSky.renderOrder = -1;
   envScene.add(envSky);
   // ground hemisphere: sunlit snow bounce
-  const gnd = new THREE.Mesh(new THREE.SphereGeometry(90, 32, 16, 0, Math.PI * 2, Math.PI / 2 + 0.05, Math.PI / 2), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.36, 0.42, 0.54), side: THREE.BackSide }));
+  const gnd = new THREE.Mesh(new THREE.SphereGeometry(90, 32, 16, 0, Math.PI * 2, Math.PI / 2 + 0.05, Math.PI / 2), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.30, 0.38, 0.54), side: THREE.BackSide }));
   envScene.add(gnd);
   const pm = new THREE.PMREMGenerator(renderer);
   scene.environment = pm.fromScene(envScene, 0.02, 0.1, 1000).texture;
-  scene.environmentIntensity = 0.6;
+  scene.environmentIntensity = 0.45;
   pm.dispose();
 }
-const sun = new THREE.DirectionalLight(new THREE.Color(1.0, 0.955, 0.88), 5.2);
+const sun = new THREE.DirectionalLight(new THREE.Color(0xfff0d8), 6.4);
 sun.castShadow = true;
 sun.shadow.mapSize.set(tier.shadow, tier.shadow);
-const sc = sun.shadow.camera; sc.left = -24; sc.right = 24; sc.top = 24; sc.bottom = -24; sc.near = 1; sc.far = 400;
-sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.035; sun.shadow.radius = 3;
+const sc = sun.shadow.camera; sc.left = -15; sc.right = 15; sc.top = 15; sc.bottom = -15; sc.near = 1; sc.far = 400;
+sun.shadow.bias = -0.00025; sun.shadow.normalBias = 0.02; sun.shadow.radius = 1.5;
 scene.add(sun, sun.target);
 
-buildWorld(scene, tier.name);
-const prints = new Footprints(scene);
+const START_S_INIT = 40;
+const world = buildWorld(scene, tier.name);
+let texReady = false;
+loadTextures(renderer).then(() => { texReady = true; });
+world.band.update(START_S_INIT, Infinity);
 const body = new Body(scene, camera);
 const weather = new Weather(scene, tier.name === 'low' ? 900 : 1400);
 const post = new Post(renderer, tier);
@@ -101,7 +104,7 @@ const G = {
   bobY: 0, bobV: 0, rollKick: 0, shake: 0, summitT: -1, timer: 0, hudOn: true,
   feet: [{ x: 0, y: 0, z: 0, pitch: 0 }, { x: 0, y: 0, z: 0, pitch: 0 }], swingFrom: { x: 0, z: 0 },
 };
-function footAt(s, lat) { const x = crestX(s) + lat, z = -s; return { x, y: heightAt(x, z), z, pitch: 0 }; }
+function footAt(s, lat) { const x = crestX(s) + trenchC(s) + lat, z = -s; return { x, y: heightAt(x, z), z, pitch: 0 }; }
 function placeFeet() {
   G.feet[0] = footAt(G.s + 0.12 - G.stepLen * 0.5, G.lat - 0.13);
   G.feet[1] = footAt(G.s + 0.12 + G.stepLen * 0.5, G.lat + 0.13);
@@ -191,9 +194,9 @@ function sim(dt) {
     G.bV += acc * dt; G.b += G.bV * dt;
     G.latV += ((G.b * 0.5 + steer * 0.18) - G.latV) * Math.min(1, dt * 4);
     if (!anchored) G.lat += G.latV * dt;
-    if (auto) { G.b = clamp(G.b, -0.6, 0.6); G.lat = clamp(G.lat, -crestW(G.s) * 0.5, crestW(G.s) * 0.5); } // the showcase never falls
+    if (auto) { G.b = clamp(G.b, -0.6, 0.6); G.lat = clamp(G.lat, -0.12, 0.12); } // the showcase never falls
     const lim = crestW(G.s) + 0.32;
-    if (G.state === 'walk' && (Math.abs(G.b) > 1 || Math.abs(G.lat) > lim)) {
+    if (G.state === 'walk' && !auto && (Math.abs(G.b) > 1 || Math.abs(G.lat) > lim)) {
       G.state = 'slip'; G.slipT = 0; G.slipDir = Math.sign(Math.abs(G.b) > 1 ? G.b : G.lat) || 1; G.stepping = false;
       hud.toast('Slipping — plant the axe!'); G.shake = 0.8;
     }
@@ -216,7 +219,7 @@ function sim(dt) {
       f.pitch = Math.sin(Math.PI * u) * 0.35 - (u > 0.8 ? (1 - u) * 0.6 : 0);
       if (G.stepT >= 1) { // footfall
         f.y = to.y; f.pitch = 0;
-        G.stepping = false; audio.step(G.foot, 1); prints.stamp(f.x, f.z, pathYaw(G.s));
+        G.stepping = false; audio.step(G.foot, 1); 
         G.bobV -= 0.55; G.rollKick += G.foot ? -0.012 : 0.012; G.b += (Math.random() - 0.5) * 0.06;
         weather.burst(new THREE.Vector3(f.x, f.y + 0.02, f.z), 6, 0.5, 0.4);
         G.foot ^= 1; G.ex = Math.min(1, G.ex + 0.035);
@@ -265,12 +268,14 @@ function sim(dt) {
 const tmp = new THREE.Vector3();
 function frame(dt) {
   const t = G.t;
-  const x = crestX(G.s) + G.lat, z = -G.s;
-  const ground = Math.max(heightAt(x, z), (G.feet[0].y + G.feet[1].y) * 0.5 - 0.05);
+  const x = crestX(G.s) + trenchC(G.s) + G.lat, z = -G.s;
+  const gT = Math.max(heightAt(x, z), (G.feet[0].y + G.feet[1].y) * 0.5 - 0.05);
+  G.gY = G.gY == null || Math.abs(gT - G.gY) > 3 ? gT : G.gY + (gT - G.gY) * Math.min(1, dt * 5);
+  const ground = G.gY;
   const crouch = G.plant * 0.2 + (G.state === 'slip' ? 0.35 : 0) + (G.state === 'arrest' ? 0.3 * (1 - smooth(0.3, 2, G.arrestT)) : 0);
   const sway = Math.sin(G.phase * Math.PI * 2) * 0.022;
   const eye = tmp.set(x + Math.cos(G.yaw) * sway, ground + 1.63 - crouch + G.bobY * 0.12 + Math.abs(Math.sin(G.phase * Math.PI * 2)) * 0.012, z - Math.sin(G.yaw) * sway);
-  camera.position.copy(eye);
+  camera.position.copy(eye); if (window.__camOff) camera.position.add(window.__camOff);
   const gust = G.wind.str;
   const shakeN = (G.shake + gust * 0.08) * 0.02;
   camera.rotation.set(
@@ -279,7 +284,8 @@ function frame(dt) {
     -G.b * 0.2 + G.rollKick + (G.state === 'fall' ? -G.slipDir * G.fallT * 0.8 : 0) + Math.sin(t * 7.3) * gust * 0.004);
   sky.position.copy(camera.position);
   // sun + shadow box follow the climber
-  sun.position.copy(eye).addScaledVector(SUN_DIR, 200); sun.target.position.copy(eye);
+  { const fx = -Math.sin(G.yaw), fz = -Math.cos(G.yaw); sun.target.position.set(eye.x + fx * 9, eye.y - 1.5, eye.z + fz * 9); sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, 200); }
+  world.band.update(G.s);
   shared.uTime.value = t;
   body.arm.position.copy(camera.position);
   body.arm.rotation.set(G.lookPitch * 0.42 - 0.02 + G.bobY * 0.03, G.yaw, camera.rotation.z * 0.6, 'YXZ');
@@ -290,7 +296,7 @@ function frame(dt) {
   const fu = post.final.uniforms;
   fu.uFrost.value += ((gust * 0.45 + slipK * 0.6) - fu.uFrost.value) * Math.min(1, dt * 3);
   fu.uSlip.value += (slipK - fu.uSlip.value) * Math.min(1, dt * 6);
-  fu.uFade.value = G.state === 'fall' ? smooth(0.4, 1.4, G.fallT) : Math.max(0, fu.uFade.value - dt * 1.5);
+  fu.uFade.value = Math.min(1, G.state === 'fall' && G.mode === 'play' ? smooth(0.4, 1.4, G.fallT) : Math.max(0, fu.uFade.value - dt * 1.5));
   audio.update(dt, { wind: G.wind.base + gust * 0.5, gust, exertion: G.ex, slip: slipK, altitude: smooth(0, SUMMIT_S, G.s) });
   hud.update({ alt: altitudeAt(G.s), b: G.b, gust, windDir: G.wind.dir, plant: G.plant, auto: G.mode === 'auto', state: G.state, timer: G.timer, summit: G.summitT >= 0 });
 }
@@ -300,7 +306,7 @@ let last = performance.now(), acc = 0, frames = 0, ftAvg = 16, tierClock = 0;
 const STEP = 1 / 120;
 function loop(now) {
   requestAnimationFrame(loop);
-  let dt = Math.min(0.1, (now - last) / 1000); last = now;
+  let dt = Math.max(0, Math.min(0.1, (now - last) / 1000)); last = Math.max(last, now); // rAF stamps can predate the last long task
   if (window.__areteFixedDt) dt = window.__areteFixedDt;
   acc += dt; let n = 0;
   while (acc >= STEP && n < 24) { sim(STEP); acc -= STEP; n++; }
@@ -316,9 +322,10 @@ hud.title(true);
 
 // ---------- test / debug hooks ----------
 window.ARETE = {
-  G, get frames() { return frames; }, tier: () => tier.name, gpu,
+  G, get frames() { return frames; }, tier: () => tier.name, gpu, get ready() { return texReady && world.band.pending === 0; },
   look(yaw, pitch) { lookOverride = yaw == null ? null : [yaw, pitch]; },
   takeControl, plantAxe, respawn,
   gust(dir = 1, peak = 1.3, dur = 4) { Object.assign(G.wind, { dir, peak, dur, t: dur * 0.45 }); },
   setLook(yaw, pitch) { G.lookYaw = yaw; G.lookPitch = pitch; },
+  hideTitle() { hud.title(false); }, showTitle() { hud.title(true); }, world, scene, camera, THREE, shared, post, body,
 };

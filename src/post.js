@@ -20,9 +20,9 @@ export class Post {
     this.blur = new THREE.ShaderMaterial({ vertexShader: VS, uniforms: { t: { value: null }, dir: { value: new THREE.Vector2() } }, depthTest: false, depthWrite: false,
       fragmentShader: 'uniform sampler2D t; uniform vec2 dir; varying vec2 vUv; void main(){ vec3 s = texture2D(t, vUv).rgb*0.2270270; s += (texture2D(t, vUv+dir*1.3846).rgb + texture2D(t, vUv-dir*1.3846).rgb)*0.3162162; s += (texture2D(t, vUv+dir*3.2307).rgb + texture2D(t, vUv-dir*3.2307).rgb)*0.0702702; gl_FragColor = vec4(s, 1.0); }' });
     this.final = new THREE.ShaderMaterial({ vertexShader: VS, depthTest: false, depthWrite: false,
-      uniforms: { tScene: { value: null }, tB1: { value: null }, tB2: { value: null }, uBloom: { value: 0.11 }, uExposure: { value: 0.82 }, uFrost: { value: 0 }, uSlip: { value: 0 }, uFade: { value: 0 }, uTime: { value: 0 }, uAspect: { value: 1 } },
+      uniforms: { tScene: { value: null }, tB1: { value: null }, tB2: { value: null }, uBloom: { value: 0.11 }, uExposure: { value: 0.74 }, uFrost: { value: 0 }, uSlip: { value: 0 }, uFade: { value: 0 }, uTime: { value: 0 }, uAspect: { value: 1 }, uRaw: { value: 0 } },
       fragmentShader: /* glsl */`
-        uniform sampler2D tScene, tB1, tB2; uniform float uBloom, uExposure, uFrost, uSlip, uFade, uTime, uAspect; varying vec2 vUv;
+        uniform sampler2D tScene, tB1, tB2; uniform float uBloom, uExposure, uFrost, uSlip, uFade, uTime, uAspect, uRaw; varying vec2 vUv;
         vec3 RRTAndODTFit(vec3 v){ vec3 a = v*(v+0.0245786)-0.000090537; vec3 b = v*(0.983729*v+0.4329510)+0.238081; return a/b; }
         vec3 aces(vec3 c){
           const mat3 I = mat3(vec3(0.59719,0.07600,0.02840), vec3(0.35458,0.90834,0.13383), vec3(0.04823,0.01566,0.83777));
@@ -46,6 +46,7 @@ export class Post {
           float vig = 1.0 - (0.22 + uSlip*0.5)*smoothstep(0.35, 1.05, r);
           c *= vig;
           c = mix(c, vec3(1.0), uFade);
+          if (uRaw > 0.5) c = clamp(texture2D(tScene, uv).rgb, 0.0, 1.0);
           c = srgb(c);
           c += (h(gl_FragCoord.xy + fract(uTime)*91.0) - 0.5)/255.0;
           gl_FragColor = vec4(c, 1.0);

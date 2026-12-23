@@ -1,26 +1,121 @@
-// Builds the ridge ribbon (dense near the crest), the valley + peak ring, marker wands and the summit cross.
+// Builds the ridge: a streamed, densely sculpted crest band (boot trench, berms, clods) with LODs,
+// coarse flank ribbons either side, the valley, marker wands and the summit cross.
 import * as THREE from 'three';
 import { heightAt, crestX, crestY, crestW, SUMMIT_S, pathYaw, normalAt } from './world.js';
 import { makeTerrainMaterial, hazeProp } from './shaders.js';
 import { smooth } from './noise.js';
 
-export const RIBBON = { s0: -160, s1: 900, ds: 1.0, half: 70, maxD: 1400 };
+export const RIBBON = { s0: -160, s1: 900, ds: 1.0, half: 60, maxD: 1400 };
+export const BAND = 3.6;          // half-width of the sculpted crest band (m)
+const CHUNK = 12;                 // band chunk length along the crest (m)
 
-function colD(n) { // non-uniform lateral spacing: centimetres on the crest, hundreds of metres at the base
+function bandCols(fine) {
+  const c = [];
+  if (fine) {
+    for (let d = -BAND; d < -2.0 - 1e-6; d += 0.1) c.push(d);
+    for (let i = -40; i <= 40; i++) c.push(i * 0.05);
+    for (let d = 2.1; d <= BAND + 1e-6; d += 0.1) c.push(d);
+  } else for (let d = -BAND; d <= BAND + 1e-6; d += 0.2) c.push(d);
+  return c;
+}
+const COLS_FINE = bandCols(true), COLS_LO = bandCols(false);
+
+// Incremental grid builder so a fine chunk never stalls a frame.
+function* bandChunkJob(s0, s1, ds, cols, mat, out) {
+  const nc = cols.length, nr = Math.round((s1 - s0) / ds) + 1, R = nr + 2; // +1 row each end for normals
+  const H = new Float32Array(R * nc);
+  for (let r = 0; r < R; r++) {
+    const s = s0 + (r - 1) * ds, cx = crestX(s);
+    for (let c = 0; c < nc; c++) H[r * nc + c] = heightAt(cx + cols[c], -s);
+    if (r % 6 === 5) yield;
+  }
+  const nv = nr * nc, sk = 2 * nc + 2 * nr; // + skirts
+  const pos = new Float32Array((nv + sk) * 3), nor = new Float32Array((nv + sk) * 3), ao = new Float32Array(nv + sk);
+  const K = ds < 0.2 ? 3 : 1;
+  for (let r = 0; r < nr; r++) {
+    const R0 = r + 1, s = s0 + r * ds, cx = crestX(s), dcx = crestX(s + ds) - crestX(s - ds);
+    for (let c = 0; c < nc; c++) {
+      const i = r * nc + c, h = H[R0 * nc + c];
+      pos[i * 3] = cx + cols[c]; pos[i * 3 + 1] = h; pos[i * 3 + 2] = -s;
+      const c0 = Math.max(0, c - 1), c1 = Math.min(nc - 1, c + 1);
+      const dx = cols[c1] - cols[c0], dhx = (H[R0 * nc + c1] - H[R0 * nc + c0]) / dx;
+      const dhs = (H[(R0 + 1) * nc + c] - H[(R0 - 1) * nc + c]) / (2 * ds);
+      // tangents: along x: (1, dhx, 0); along s (world -z): (dcx/2ds, dhs, -1)
+      const ax = 1, ay = dhx, az = 0, bx = dcx / (2 * ds), by = dhs, bz = -1;
+      let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+      if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+      const l = Math.hypot(nx, ny, nz); nor[i * 3] = nx / l; nor[i * 3 + 1] = ny / l; nor[i * 3 + 2] = nz / l;
+      // cavity AO from the local neighbourhood
+      let sum = 0, n = 0;
+      for (let rr = -K; rr <= K; rr++) { const RR = Math.min(R - 1, Math.max(0, R0 + rr)); for (let cc = -K; cc <= K; cc++) { const C = Math.min(nc - 1, Math.max(0, c + cc)); sum += H[RR * nc + C]; n++; } }
+      ao[i] = Math.min(1, Math.max(0.55, 1 + (h - sum / n) * (ds < 0.2 ? 2.5 : 1.6)));
+    }
+    if (r % 20 === 19) yield;
+  }
+  // skirts: duplicate border vertices 0.45 m lower
+  let k = nv; const skirtOf = [];
+  const addSkirt = (i) => { pos[k * 3] = pos[i * 3]; pos[k * 3 + 1] = pos[i * 3 + 1] - 0.45; pos[k * 3 + 2] = pos[i * 3 + 2]; nor[k * 3] = nor[i * 3]; nor[k * 3 + 1] = nor[i * 3 + 1]; nor[k * 3 + 2] = nor[i * 3 + 2]; ao[k] = ao[i] * 0.8; return k++; };
+  const idx = [];
+  for (let r = 0; r < nr - 1; r++) for (let c = 0; c < nc - 1; c++) { const a = r * nc + c, b = a + 1, d = a + nc, e = d + 1; idx.push(a, b, d, b, e, d); }
+  const strip = (list) => { const sk2 = list.map(addSkirt); for (let j = 0; j < list.length - 1; j++) idx.push(list[j], sk2[j], list[j + 1], list[j + 1], sk2[j], sk2[j + 1], list[j], list[j + 1], sk2[j], list[j + 1], sk2[j + 1], sk2[j]); };
+  strip(Array.from({ length: nc }, (_, c) => c));
+  strip(Array.from({ length: nc }, (_, c) => (nr - 1) * nc + c));
+  strip(Array.from({ length: nr }, (_, r) => r * nc));
+  strip(Array.from({ length: nr }, (_, r) => r * nc + nc - 1));
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos.subarray(0, k * 3), 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(nor.subarray(0, k * 3), 3));
+  g.setAttribute('aAo', new THREE.BufferAttribute(ao.subarray(0, k), 1));
+  g.setIndex(nv + sk > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
+  g.computeBoundingSphere(); g.computeBoundingBox();
+  const m = new THREE.Mesh(g, mat); m.castShadow = true; m.receiveShadow = true;
+  out.mesh = m;
+}
+
+export class CrestBand {
+  constructor(group, matFine, matLo) {
+    this.group = group; this.matFine = matFine; this.matLo = matLo;
+    this.lo = new Map(); this.fine = new Map(); this.jobs = [];
+    for (let s0 = RIBBON.s0; s0 < RIBBON.s1; s0 += CHUNK) { const o = {}; const it = bandChunkJob(s0, s0 + CHUNK, 0.5, COLS_LO, matLo, o); while (!it.next().done); group.add(o.mesh); this.lo.set(s0, o.mesh); }
+  }
+  key(s) { return RIBBON.s0 + Math.floor((s - RIBBON.s0) / CHUNK) * CHUNK; }
+  // keep fine chunks around s; budgetMs bounds the work per frame (Infinity = synchronous)
+  update(s, budgetMs = 6) {
+    const want = new Set();
+    for (let q = s - 14; q < s + 50; q += CHUNK) { const k = this.key(q); if (k >= RIBBON.s0 && k < RIBBON.s1) want.add(k); }
+    want.add(this.key(s + 50));
+    for (const k of want) if (!this.fine.has(k) && !this.jobs.some((j) => j.k === k)) { const o = {}; this.jobs.push({ k, o, it: bandChunkJob(k, k + CHUNK, 0.08, COLS_FINE, this.matFine, o) }); }
+    this.jobs.sort((a, b) => Math.abs(a.k + CHUNK / 2 - s) - Math.abs(b.k + CHUNK / 2 - s));
+    const t0 = performance.now();
+    while (this.jobs.length && performance.now() - t0 < budgetMs) {
+      const j = this.jobs[0];
+      if (j.it.next().done) {
+        this.jobs.shift(); this.fine.set(j.k, j.o.mesh); this.group.add(j.o.mesh);
+        const lo = this.lo.get(j.k); if (lo) lo.visible = false;
+      }
+    }
+    for (const [k, m] of this.fine) if (k < s - 30 || k > s + 70) { this.group.remove(m); m.geometry.dispose(); this.fine.delete(k); const lo = this.lo.get(k); if (lo) lo.visible = true; }
+  }
+  get pending() { return this.jobs.length; }
+}
+
+function colD(n) { // flank spacing from the band edge outward: decimetres near the crest, hundreds of metres at the base
   const t = n / RIBBON.half;
-  return 0.07 * n + (RIBBON.maxD - 0.07 * RIBBON.half) * Math.pow(t, 3.2);
+  return BAND + 0.12 * n + (RIBBON.maxD - BAND - 0.12 * RIBBON.half) * Math.pow(t, 3.0);
 }
 
 export function buildWorld(scene, tier) {
   const group = new THREE.Group();
   scene.add(group);
-  const ridgeMat = makeTerrainMaterial(1);
-  const farMat = makeTerrainMaterial(0);
+  const ridgeMat = makeTerrainMaterial(1, false);
+  const farMat = makeTerrainMaterial(0, false);
+  const bandMat = makeTerrainMaterial(1, true);
+  const bandLoMat = makeTerrainMaterial(1, false, true);
 
-  // ---------- ridge ribbon ----------
-  const cols = RIBBON.half * 2 + 1;
+  // ---------- flank ribbons (left + right of the crest band) ----------
+  const nH = RIBBON.half + 1, cols = nH * 2;
   const dCols = new Float32Array(cols);
-  for (let c = 0; c < cols; c++) { const n = c - RIBBON.half; dCols[c] = Math.sign(n) * colD(Math.abs(n)); }
+  for (let c = 0; c < nH; c++) { dCols[nH - 1 - c] = -colD(c); dCols[nH + c] = colD(c); }
   const rows = Math.round((RIBBON.s1 - RIBBON.s0) / RIBBON.ds) + 1;
   const P = new Float32Array(rows * cols * 3);
   for (let r = 0; r < rows; r++) {
@@ -47,8 +142,9 @@ export function buildWorld(scene, tier) {
     pos.set(P.subarray(r0 * cols * 3, (r1 + 1) * cols * 3)); nor.set(N.subarray(r0 * cols * 3, (r1 + 1) * cols * 3));
     const idx = [];
     for (let r = 0; r < nr - 1; r++) for (let c = 0; c < cols - 1; c++) {
+      if (c === nH - 1) continue;
       const a = r * cols + c, b = a + 1, d = a + cols, e = d + 1;
-      idx.push(a, d, b, b, d, e);
+      idx.push(a, b, d, b, e, d);
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
@@ -80,7 +176,6 @@ export function buildWorld(scene, tier) {
     const m = new THREE.Mesh(g, farMat); m.receiveShadow = false; group.add(m);
   };
   grid(MID, tier === 'low' ? 260 : 380, false);
-  grid(64000, tier === 'low' ? 180 : 240, true);
 
   // ---------- marker wands, belay stakes and summit cross ----------
   const wandMat = hazeProp(new THREE.MeshStandardMaterial({ color: 0xd2491c, roughness: 0.5 }));
@@ -113,81 +208,7 @@ export function buildWorld(scene, tier) {
   cross.traverse((o) => { if (o.isMesh) o.castShadow = true; });
   group.add(cross);
 
-  return { group, ridgeMat, farMat };
+  const band = new CrestBand(group, bandMat, bandLoMat);
+  return { group, ridgeMat, farMat, bandMat, band };
 }
 
-// ---------- carved footprints ----------
-function makePrintTextures() {
-  const W = 64, H = 160;
-  const h = new Float32Array(W * H);
-  const sole = (u, v) => { // u in [-1,1], v in [0,1] (toe at 0)
-    const fore = 1 - Math.hypot(u / 0.86, (v - 0.3) / 0.3);
-    const heel = 1 - Math.hypot(u / 0.72, (v - 0.8) / 0.19);
-    const arch = 1 - Math.hypot(u / 0.62, (v - 0.56) / 0.2);
-    return Math.max(fore, heel, arch);
-  };
-  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-    const u = (x / (W - 1)) * 2 - 1, v = y / (H - 1);
-    const sh = sole(u * 1.12, (v - 0.5) * 1.12 + 0.5);
-    let d = -smooth(-0.05, 0.18, sh);                         // carved depression
-    const lug = (Math.sin(v * 70) * Math.sin(u * 9 + v * 6)) > 0.35 ? 0.12 : 0;
-    d += lug * smooth(0.1, 0.3, sh);                          // lug pattern
-    const pts = [[-0.55, 0.12], [0.55, 0.12], [-0.6, 0.32], [0.6, 0.32], [-0.5, 0.5], [0.5, 0.5], [-0.45, 0.76], [0.45, 0.76], [0, 0.02], [-0.3, 0.02], [0.3, 0.02]];
-    for (const [px, py] of pts) { const r = Math.hypot((u - px) * 1.0, (v - py) * 2.6); d -= 0.35 * smooth(0.12, 0.0, r); } // crampon spike holes
-    d += 0.12 * smooth(-0.24, -0.04, sh) * (1 - smooth(-0.04, 0.06, sh)); // kicked-up rim
-    h[y * W + x] = d;
-  }
-  const cMap = document.createElement('canvas'); cMap.width = W; cMap.height = H;
-  const cNor = document.createElement('canvas'); cNor.width = W; cNor.height = H;
-  const iA = cMap.getContext('2d').createImageData(W, H), iN = cNor.getContext('2d').createImageData(W, H);
-  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-    const i = y * W + x, k = i * 4;
-    const hx = h[y * W + Math.min(W - 1, x + 1)] - h[y * W + Math.max(0, x - 1)];
-    const hy = h[Math.min(H - 1, y + 1) * W + x] - h[Math.max(0, y - 1) * W + x];
-    let nx = -hx * 3.2, ny = hy * 3.2, nz = 1; const l = Math.hypot(nx, ny, nz); nx /= l; ny /= l; nz /= l;
-    iN.data[k] = (nx * 0.5 + 0.5) * 255; iN.data[k + 1] = (ny * 0.5 + 0.5) * 255; iN.data[k + 2] = (nz * 0.5 + 0.5) * 255; iN.data[k + 3] = 255;
-    const depth = Math.max(0, -h[i]);
-    const u = (x / (W - 1)) * 2 - 1, v = y / (H - 1);
-    const sh = sole(u * 1.12, (v - 0.5) * 1.12 + 0.5);
-    const a = smooth(-0.26, -0.05, sh);
-    iA.data[k] = 255 * (1 - depth * 0.12); iA.data[k + 1] = 255 * (1 - depth * 0.08); iA.data[k + 2] = 255 * (1 - depth * 0.02); iA.data[k + 3] = 255 * a * 0.92;
-  }
-  cMap.getContext('2d').putImageData(iA, 0, 0); cNor.getContext('2d').putImageData(iN, 0, 0);
-  const map = new THREE.CanvasTexture(cMap); map.colorSpace = THREE.SRGBColorSpace;
-  const normalMap = new THREE.CanvasTexture(cNor);
-  return { map, normalMap };
-}
-
-export class Footprints {
-  constructor(scene) {
-    const { map, normalMap } = makePrintTextures();
-    const mat = new THREE.MeshStandardMaterial({ map, normalMap, normalScale: new THREE.Vector2(1.1, 1.1), color: new THREE.Color(0.84, 0.87, 0.93), transparent: true, depthWrite: false, roughness: 0.48, metalness: 0, envMapIntensity: 1.25 });
-    const geo = new THREE.PlaneGeometry(0.135, 0.32); geo.rotateX(-Math.PI / 2);
-    this.trail = [];
-    for (let s = RIBBON.s0 + 10, i = 0; s < SUMMIT_S - 2; s += 0.37 + Math.sin(i * 1.7) * 0.04, i++) this.trail.push([s, (i % 2 ? 1 : -1) * 0.1 + Math.sin(i * 2.3) * 0.03, i]);
-    this.max = this.trail.length + 400;
-    this.mesh = new THREE.InstancedMesh(geo, mat, this.max);
-    this.mesh.receiveShadow = true; this.mesh.frustumCulled = false; this.mesh.renderOrder = 1;
-    this.M = new THREE.Matrix4(); this.n = 0;
-    for (const [s, l, i] of this.trail) this._set(this.n++, crestX(s) + l, -s, pathYaw(s) + Math.sin(i * 3.1) * 0.12);
-    this.base = this.n; this.ring = 0;
-    this.mesh.count = this.n; this.mesh.instanceMatrix.needsUpdate = true;
-    scene.add(this.mesh);
-  }
-  _set(i, x, z, yaw) {
-    const [nx, ny, nz] = normalAt(x, z, 0.06);
-    const n = new THREE.Vector3(nx, ny, nz);
-    const f0 = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
-    const f = f0.sub(n.clone().multiplyScalar(f0.dot(n))).normalize();
-    const r = new THREE.Vector3().crossVectors(f, n);
-    this.M.makeBasis(r, n, f.clone().negate());
-    this.M.setPosition(x + nx * 0.012, heightAt(x, z) + 0.012, z + nz * 0.012);
-    this.mesh.setMatrixAt(i, this.M);
-  }
-  stamp(x, z, yaw) {
-    const i = this.base + this.ring; this.ring = (this.ring + 1) % 400;
-    this._set(i, x, z, yaw);
-    this.mesh.count = Math.max(this.mesh.count, i + 1);
-    this.mesh.instanceMatrix.needsUpdate = true;
-  }
-}
