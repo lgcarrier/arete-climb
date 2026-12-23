@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { heightAt, crestX, crestW, crestY, pathYaw, altitudeAt, trenchC, SUMMIT_S, SUMMIT_ALT, BASE_ALT } from './world.js';
 import { buildWorld } from './terrain.js';
-import { makeSkyMaterial, shared, SUN_DIR, loadTextures } from './shaders.js';
+import { makeSkyMaterial, shared, SUN_DIR, loadTextures, bakeMountainShadow } from './shaders.js';
 import { Body } from './body.js';
 import { Weather } from './effects.js';
 import { Post } from './post.js';
@@ -58,14 +58,15 @@ scene.add(sky);
   envScene.add(gnd);
   const pm = new THREE.PMREMGenerator(renderer);
   scene.environment = pm.fromScene(envScene, 0.02, 0.1, 1000).texture;
-  scene.environmentIntensity = 0.45;
+  scene.environmentIntensity = 0.34;
   pm.dispose();
 }
-const sun = new THREE.DirectionalLight(new THREE.Color(0xfff0d8), 6.4);
+const sun = new THREE.DirectionalLight(new THREE.Color(0xffe0b4), 6.4);
 sun.castShadow = true;
 sun.shadow.mapSize.set(tier.shadow, tier.shadow);
-const sc = sun.shadow.camera; sc.left = -15; sc.right = 15; sc.top = 15; sc.bottom = -15; sc.near = 1; sc.far = 400;
-sun.shadow.bias = -0.00025; sun.shadow.normalBias = 0.02; sun.shadow.radius = 1.5;
+// tight box around the climber: ~1.2 cm texels, so his silhouette (helmet, pack, axe) and every boot hole cast crisp shadows
+const sc = sun.shadow.camera; sc.left = -12; sc.right = 12; sc.top = 12; sc.bottom = -12; sc.near = 1; sc.far = 140;
+sun.shadow.bias = -0.0003; sun.shadow.normalBias = 0.018; sun.shadow.radius = 1.5;
 scene.add(sun, sun.target);
 
 const START_S_INIT = 40;
@@ -74,7 +75,25 @@ let texReady = false;
 loadTextures(renderer).then(() => { texReady = true; });
 world.band.update(START_S_INIT, Infinity);
 const body = new Body(scene, camera);
-const weather = new Weather(scene, tier.name === 'low' ? 900 : 1400);
+const weather = new Weather(scene, tier.name);
+// one-off sun-space height cascades for the mountain shadow: a 0.4 m cascade over the whole climb + a 7.8 m one over the range
+{
+  const cS = 300, near = { center: new THREE.Vector3(crestX(cS), crestY(cS), -cS), half: 430, size: tier.name === 'low' ? 1024 : 2048 };
+  const far = { center: new THREE.Vector3(0, -500, -1500), half: 8000, size: tier.name === 'low' ? 1024 : 2048 };
+  window.__mtnRT = bakeMountainShadow(renderer, scene, near, far);
+}
+// is a point in the sun? (CPU march against the same height field; used for the first-person body)
+function sunVisible(x, y, z) {
+  let t = 1.5;
+  for (let i = 0; i < 220; i++) {
+    const px = x + SUN_DIR.x * t, py = y + SUN_DIR.y * t, pz = z + SUN_DIR.z * t;
+    if (py > 2400) return 1;
+    if (heightAt(px, pz) > py) return 0;
+    t += Math.max(1.2, t * 0.035);
+  }
+  return 1;
+}
+let selfLitT = 1, selfLitClock = 0;
 const post = new Post(renderer, tier);
 const audio = new AlpineAudio();
 resize();
@@ -284,14 +303,16 @@ function frame(dt) {
     -G.b * 0.2 + G.rollKick + (G.state === 'fall' ? -G.slipDir * G.fallT * 0.8 : 0) + Math.sin(t * 7.3) * gust * 0.004);
   sky.position.copy(camera.position);
   // sun + shadow box follow the climber
-  { const fx = -Math.sin(G.yaw), fz = -Math.cos(G.yaw); sun.target.position.set(eye.x + fx * 9, eye.y - 1.5, eye.z + fz * 9); sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, 200); }
+  { const by = pathYaw(G.s), fx = -Math.sin(by), fz = -Math.cos(by); sun.target.position.set(eye.x + fx * 5, eye.y - 1.2, eye.z + fz * 5); sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, 70); }
+  selfLitClock -= dt; if (selfLitClock <= 0) { selfLitClock = 0.1; selfLitT = sunVisible(eye.x, eye.y - 0.4, eye.z); }
+  shared.uSelfLit.value += (selfLitT - shared.uSelfLit.value) * Math.min(1, dt * 4);
   world.band.update(G.s);
   shared.uTime.value = t;
   body.arm.position.copy(camera.position);
   body.arm.rotation.set(G.lookPitch * 0.42 - 0.02 + G.bobY * 0.03, G.yaw, camera.rotation.z * 0.6, 'YXZ');
   body.updateArm(G.plant, G.phase, t, G.b, G.swing);
-  body.updateLegs(eye, pathYaw(G.s), G.feet, crouch);
-  weather.update(dt, camera, G.wind.dir, gust, t);
+  body.updateLegs(eye, pathYaw(G.s), G.feet, crouch, G.lookYaw, G.b);
+  shared.uStorm.value = weather.update(dt, camera, G.wind.dir, gust, t, G.s);
   const slipK = G.state === 'slip' ? clamp(G.slipT / 1.2, 0, 1) : G.state === 'fall' ? 1 : 0;
   const fu = post.final.uniforms;
   fu.uFrost.value += ((gust * 0.45 + slipK * 0.6) - fu.uFrost.value) * Math.min(1, dt * 3);
@@ -327,5 +348,7 @@ window.ARETE = {
   takeControl, plantAxe, respawn,
   gust(dir = 1, peak = 1.3, dur = 4) { Object.assign(G.wind, { dir, peak, dur, t: dur * 0.45 }); },
   setLook(yaw, pitch) { G.lookYaw = yaw; G.lookPitch = pitch; },
+  renderer, heightAt, crestX, weather,
+  stats() { const r = renderer.info.render; return { bodyTris: body.triangles(), peakTris: world.peakTris.reduce((a, b) => a + b, 0), frameTris: r.triangles, calls: r.calls, fineChunks: world.band.fine.size, selfLit: +shared.uSelfLit.value.toFixed(2), storm: +shared.uStorm.value.toFixed(2) }; },
   hideTitle() { hud.title(false); }, showTitle() { hud.title(true); }, world, scene, camera, THREE, shared, post, body,
 };

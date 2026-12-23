@@ -1,7 +1,7 @@
 // Builds the ridge: a streamed, densely sculpted crest band (boot trench, berms, clods) with LODs,
 // coarse flank ribbons either side, the valley, marker wands and the summit cross.
 import * as THREE from 'three';
-import { heightAt, crestX, crestY, crestW, SUMMIT_S, pathYaw, normalAt } from './world.js';
+import { heightAt, baseHeightAt, crestX, crestY, crestW, SUMMIT_S, pathYaw, normalAt, PEAKS, peakH } from './world.js';
 import { makeTerrainMaterial, hazeProp } from './shaders.js';
 import { smooth } from './noise.js';
 
@@ -11,9 +11,11 @@ const CHUNK = 12;                 // band chunk length along the crest (m)
 
 function bandCols(fine) {
   const c = [];
-  if (fine) {
+  if (fine) { // 2.5 cm across the crest so every boot post-hole is real geometry
     for (let d = -BAND; d < -2.0 - 1e-6; d += 0.1) c.push(d);
-    for (let i = -40; i <= 40; i++) c.push(i * 0.05);
+    for (let i = -40; i < -20; i++) c.push(i * 0.05);
+    for (let i = -40; i <= 40; i++) c.push(i * 0.025);
+    for (let i = 21; i <= 40; i++) c.push(i * 0.05);
     for (let d = 2.1; d <= BAND + 1e-6; d += 0.1) c.push(d);
   } else for (let d = -BAND; d <= BAND + 1e-6; d += 0.2) c.push(d);
   return c;
@@ -31,7 +33,7 @@ function* bandChunkJob(s0, s1, ds, cols, mat, out) {
   }
   const nv = nr * nc, sk = 2 * nc + 2 * nr; // + skirts
   const pos = new Float32Array((nv + sk) * 3), nor = new Float32Array((nv + sk) * 3), ao = new Float32Array(nv + sk);
-  const K = ds < 0.2 ? 3 : 1;
+  const K = ds < 0.05 ? 4 : ds < 0.2 ? 3 : 1;
   for (let r = 0; r < nr; r++) {
     const R0 = r + 1, s = s0 + r * ds, cx = crestX(s), dcx = crestX(s + ds) - crestX(s - ds);
     for (let c = 0; c < nc; c++) {
@@ -48,7 +50,7 @@ function* bandChunkJob(s0, s1, ds, cols, mat, out) {
       // cavity AO from the local neighbourhood
       let sum = 0, n = 0;
       for (let rr = -K; rr <= K; rr++) { const RR = Math.min(R - 1, Math.max(0, R0 + rr)); for (let cc = -K; cc <= K; cc++) { const C = Math.min(nc - 1, Math.max(0, c + cc)); sum += H[RR * nc + C]; n++; } }
-      ao[i] = Math.min(1, Math.max(0.55, 1 + (h - sum / n) * (ds < 0.2 ? 2.5 : 1.6)));
+      ao[i] = Math.min(1, Math.max(0.3, 1 + (h - sum / n) * (ds < 0.05 ? 4.2 : ds < 0.2 ? 2.5 : 1.6)));
     }
     if (r % 20 === 19) yield;
   }
@@ -84,7 +86,7 @@ export class CrestBand {
     const want = new Set();
     for (let q = s - 14; q < s + 50; q += CHUNK) { const k = this.key(q); if (k >= RIBBON.s0 && k < RIBBON.s1) want.add(k); }
     want.add(this.key(s + 50));
-    for (const k of want) if (!this.fine.has(k) && !this.jobs.some((j) => j.k === k)) { const o = {}; this.jobs.push({ k, o, it: bandChunkJob(k, k + CHUNK, 0.08, COLS_FINE, this.matFine, o) }); }
+    for (const k of want) if (!this.fine.has(k) && !this.jobs.some((j) => j.k === k)) { const o = {}; this.jobs.push({ k, o, it: bandChunkJob(k, k + CHUNK, 0.035, COLS_FINE, this.matFine, o) }); }
     this.jobs.sort((a, b) => Math.abs(a.k + CHUNK / 2 - s) - Math.abs(b.k + CHUNK / 2 - s));
     const t0 = performance.now();
     while (this.jobs.length && performance.now() - t0 < budgetMs) {
@@ -122,7 +124,7 @@ export function buildWorld(scene, tier) {
     const s = RIBBON.s0 + r * RIBBON.ds, z = -s, cx = crestX(s);
     for (let c = 0; c < cols; c++) {
       const x = cx + dCols[c], i = (r * cols + c) * 3;
-      P[i] = x; P[i + 1] = heightAt(x, z); P[i + 2] = z;
+      P[i] = x; P[i + 1] = baseHeightAt(x, z); P[i + 2] = z;
     }
   }
   const N = new Float32Array(rows * cols * 3);
@@ -152,7 +154,7 @@ export function buildWorld(scene, tier) {
     g.setIndex(idx);
     g.computeBoundingSphere(); g.computeBoundingBox();
     const m = new THREE.Mesh(g, ridgeMat);
-    m.castShadow = true; m.receiveShadow = true;
+    m.castShadow = true; m.receiveShadow = true; m.layers.enable(2); // layer 2 = mountain-shadow occluders
     group.add(m);
   }
 
@@ -164,7 +166,7 @@ export function buildWorld(scene, tier) {
     const pa = g.attributes.position;
     for (let i = 0; i < pa.count; i++) {
       const x = pa.getX(i), z = pa.getZ(i), s = -z;
-      let y = heightAt(x, z);
+      let y = baseHeightAt(x, z);
       if (s > RIBBON.s0 + 20 && s < RIBBON.s1 - 20) { // tuck under the detailed ribbon
         const a = Math.abs(x - crestX(s));
         y -= 40 * (1 - smooth(RIBBON.maxD - 200, RIBBON.maxD - 20, a));
@@ -173,9 +175,22 @@ export function buildWorld(scene, tier) {
       pa.setY(i, y);
     }
     g.computeVertexNormals();
-    const m = new THREE.Mesh(g, farMat); m.receiveShadow = false; group.add(m);
+    const m = new THREE.Mesh(g, farMat); m.receiveShadow = false; m.layers.enable(2); group.add(m);
   };
   grid(MID, tier === 'low' ? 260 : 380, false);
+
+  // ---------- towering neighbour peaks: own dense meshes, intersecting the valley ----------
+  const peakTris = [];
+  for (const p of PEAKS) {
+    const size = p.R * 2.9, seg = tier === 'low' ? 160 : 256;
+    const g = new THREE.PlaneGeometry(size, size, seg, seg);
+    g.rotateX(-Math.PI / 2); g.translate(p.x, 0, p.z);
+    const pa = g.attributes.position;
+    for (let i = 0; i < pa.count; i++) { const y = peakH(p, pa.getX(i), pa.getZ(i)); pa.setY(i, y < -1600 ? -1600 : y); }
+    g.computeVertexNormals(); g.computeBoundingSphere();
+    const m = new THREE.Mesh(g, farMat); m.receiveShadow = false; m.layers.enable(2); m.name = 'peak-' + p.name;
+    group.add(m); peakTris.push(seg * seg * 2);
+  }
 
   // ---------- marker wands, belay stakes and summit cross ----------
   const wandMat = hazeProp(new THREE.MeshStandardMaterial({ color: 0xd2491c, roughness: 0.5 }));
@@ -209,6 +224,6 @@ export function buildWorld(scene, tier) {
   group.add(cross);
 
   const band = new CrestBand(group, bandMat, bandLoMat);
-  return { group, ridgeMat, farMat, bandMat, band };
+  return { group, ridgeMat, farMat, bandMat, band, peakTris };
 }
 

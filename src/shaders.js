@@ -2,12 +2,13 @@
 // photographic panorama sky and aerial perspective.
 import * as THREE from 'three';
 
-// low golden sun from the right of the climb direction (-Z), ~19 deg elevation
-export const SUN_DIR = new THREE.Vector3(0.82, 0.46, -0.34).normalize();
+// low golden sun from behind-right of the climb direction (-Z), ~24 deg elevation: it rakes the right flank,
+// throws the climber's own shadow forward onto the crest, and lets the needle behind us shade the ridge ahead.
+export const SUN_DIR = new THREE.Vector3(0.42, 0.40, 0.81).normalize();
 
 export const shared = {
   uSunDir: { value: SUN_DIR },
-  uSunCol: { value: new THREE.Vector3(1.0, 0.94, 0.85) },
+  uSunCol: { value: new THREE.Vector3(1.0, 0.87, 0.70) },
   uHazeCol: { value: new THREE.Vector3(0.36, 0.52, 0.86) },
   uHazeSun: { value: new THREE.Vector3(1.3, 1.1, 0.85) },
   uHazeA: { value: 4.2e-5 },
@@ -21,7 +22,39 @@ export const shared = {
   uTile: { value: 1.25 },
   uDbg: { value: 0 },
   uPom: { value: 1 },
+  // mountain shadow: two sun-space height cascades rendered once from the peaks + flanks + valley
+  uMtnTex: { value: null }, // atlas: left half = near cascade, right half = far cascade
+  uMtnMat0: { value: new THREE.Matrix4() }, uMtnMat1: { value: new THREE.Matrix4() },
+  uMtnP: { value: new THREE.Vector4(0, 0.5, 7, 0) }, // x on, y texel0 (m), z texel1 (m)
+  uStorm: { value: 0.55 },  // blowing-snow air (0..1.3), follows the gusts
+  uSelfLit: { value: 1 },   // is the climber himself in the needle's shadow (first-person body)
 };
+
+// Sun-space height maps: stored value = (dot(P, sun) + 20000) / 40000, 0 = nothing.
+export const MTN_GLSL = /* glsl */`
+uniform sampler2D uMtnTex; uniform mat4 uMtnMat0, uMtnMat1; uniform vec4 uMtnP;
+float mtnPCF(vec2 uv, int k, float dN){
+  ivec2 ts = textureSize(uMtnTex, 0); int N = ts.y; ivec2 lo = ivec2(k*N, 0), hi = ivec2(k*N + N - 1, N - 1);
+  vec2 st = uv*float(N) - 0.5; vec2 fl = floor(st); vec2 f = st - fl;
+  ivec2 b = ivec2(fl) - 1 + lo; float acc = 0.0;
+  for (int y = 0; y < 4; y++){ float wy = y == 0 ? 1.0 - f.y : (y == 3 ? f.y : 1.0);
+    for (int x = 0; x < 4; x++){ float wx = x == 0 ? 1.0 - f.x : (x == 3 ? f.x : 1.0);
+      float o = texelFetch(uMtnTex, clamp(b + ivec2(x, y), lo, hi), 0).r;
+      acc += wx*wy*step(o, dN); } }
+  return acc/9.0;
+}
+float mtnShadow(vec3 P, float NdL){
+  if (uMtnP.x < 0.5) return 1.0;
+  float dN = (dot(P, uSunDir) + 20000.0)/40000.0;
+  float nl = clamp(NdL, 0.06, 1.0);
+  float tanA = min(sqrt(1.0 - nl*nl)/nl, 8.0);
+  vec4 c = uMtnMat0*vec4(P, 1.0);
+  if (abs(c.x) < 0.97 && abs(c.y) < 0.97) return mtnPCF(c.xy*0.5 + 0.5, 0, dN + (0.9 + uMtnP.y*1.6*tanA)/40000.0);
+  c = uMtnMat1*vec4(P, 1.0);
+  if (abs(c.x) < 0.995 && abs(c.y) < 0.995) return mtnPCF(c.xy*0.5 + 0.5, 1, dN + (5.0 + uMtnP.z*1.6*tanA)/40000.0);
+  return 1.0;
+}
+`;
 
 // Load every photographic map; resolves when all are on the GPU-ready side.
 export function loadTextures(renderer) {
@@ -59,6 +92,12 @@ vec4 noised(vec3 x){
 vec4 fbmd(vec3 p, int oct){
   float a = 0.5, f = 1.0; vec4 s = vec4(0.0);
   for (int i = 0; i < 6; i++){ if (i >= oct) break; vec4 n = noised(p*f); s.x += a*n.x; s.yzw += a*f*n.yzw; a *= 0.5; f *= 2.03; }
+  return s;
+}
+// footprint-filtered fbm: octaves finer than ~2 pixels fade to their mean (kills far-peak speckle)
+vec4 fbmdA(vec3 p, int oct, float pwS){
+  float a = 0.5, f = 1.0; vec4 s = vec4(0.0);
+  for (int i = 0; i < 6; i++){ if (i >= oct) break; float w = 1.0 - smoothstep(0.22, 0.55, f*pwS); if (w <= 0.0) { s.x += a*0.5; } else { vec4 n = noised(p*f); s.x += a*mix(0.5, n.x, w); s.yzw += a*f*n.yzw*w; } a *= 0.5; f *= 2.03; }
   return s;
 }
 float vnoise2(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f);
@@ -106,6 +145,7 @@ vec3 skyCol(vec3 d){
 `;
 
 const HAZE_GLSL = /* glsl */`
+uniform float uStorm;
 vec3 applyHaze(vec3 col, vec3 P){
   vec3 rd = P - cameraPosition; float dd = length(rd); rd /= max(dd, 1e-3);
   float k = rd.y * uHazeB;
@@ -116,6 +156,10 @@ vec3 applyHaze(vec3 col, vec3 P){
   vec3 ext = exp(-vec3(0.55, 0.78, 1.0) * uHazeA * 3.2 * term);
   vec3 tinted = col * mix(vec3(1.0), ext, 0.6) + hc * (1.0 - ext) * 0.3;
   vec3 res = mix(tinted, hc, amt);
+  // blowing-snow storm air: cold, faintly sunlit veil that thickens with distance and during gusts
+  float st = uStorm * (1.0 - exp(-dd*0.0007)) * 0.07 + uStorm * (1.0 - exp(-dd*0.02)) * 0.05;
+  vec3 sc = mix(vec3(0.60, 0.68, 0.80), uHazeSun*0.8, pow(sd, 4.0)*0.45);
+  res = mix(res, sc, clamp(st, 0.0, 0.6));
   float far = smoothstep(3200.0, 7000.0, dd);
   if (far > 0.0) res = mix(res, skyCol(rd), far);
   return res;
@@ -127,7 +171,7 @@ varying vec3 vWPos; varying vec3 vWNorm; varying float vAo;
 uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uHazeCol; uniform vec3 uHazeSun;
 uniform float uHazeA; uniform float uHazeB; uniform float uTime; uniform float uDetail;
 uniform sampler2D uSnowAlb, uSnowORH, uGranAlb, uGranNor; uniform float uTile; uniform float uDbg; uniform float uPom;
-` + NOISE_GLSL + PANO_GLSL + HAZE_GLSL + /* glsl */`
+` + NOISE_GLSL + PANO_GLSL + HAZE_GLSL + MTN_GLSL + /* glsl */`
 float snowH(vec2 uv, vec2 gx, vec2 gy){ return textureGrad(uSnowORH, uv, gx, gy).b; }
 `;
 
@@ -137,10 +181,11 @@ const SURFACE = /* glsl */`
   vec3 V = (cameraPosition - P)/max(dist, 1e-4);
   float fineF = (1.0 - smoothstep(14.0, 60.0, dist)) * uDetail;
   float midF = 1.0 - smoothstep(80.0, 900.0, dist);
-  vec4 m1 = fbmd(P*0.045, 4);
+  float pwP = length(fwidth(P));
+  vec4 m1 = fbmdA(P*0.045, 4, pwP*0.045);
   float ny = Ng.y;
   float snow = smoothstep(0.42, 0.62, ny + (m1.x - 0.5)*0.62);
-  vec4 r1 = fbmd(P*vec3(0.12, 0.32, 0.12), 3);
+  vec4 r1 = fbmdA(P*vec3(0.12, 0.32, 0.12), 3, pwP*0.32);
   float aa = 1.0 - smoothstep(60.0, 400.0, dist);
   float strata = mix(0.5, fbmd(vec3(P.x*0.07, P.y*0.45 + r1.x*2.5, P.z*0.07), 2).x, aa);
   float ledge = smoothstep(0.52, 0.7, strata*0.6 + r1.x*0.5) * smoothstep(0.22, 0.45, ny + (m1.x - 0.5)*0.3);
@@ -149,12 +194,18 @@ const SURFACE = /* glsl */`
   snow = max(snow, smoothstep(-0.1, 0.2, ny + (m1.x - 0.5)*0.3)); // sculpted clods stay snow, even their steep faces
 #endif
   vec4 fb = vec4(0.0);
-  if (midF < 1.0) { fb = fbmd(P*0.006, 3); fb.yzw *= 0.006*70.0*(1.0 - midF); }
+  if (midF < 1.0) { fb = fbmdA(P*0.006, 4, pwP*0.006); fb.yzw *= 0.006*70.0*(1.0 - midF); }
+  vec4 fr = vec4(0.0);
+  if (midF < 1.0) { // distant granite faces: ridged gullies + strata that survive at kilometres
+    fr = fbmdA(vec3(P.x*0.021, P.y*0.05, P.z*0.021), 5, pwP*0.05); fr.yzw *= vec3(0.021, 0.05, 0.021)*90.0*(1.0 - midF)*(1.0 - smoothstep(5000.0, 9000.0, dist));
+    fb.yzw += fr.yzw;
+  }
   float nyF = normalize(Ng - (fb.yzw - Ng*dot(fb.yzw, Ng))).y;
-  snow = mix(snow, smoothstep(0.62, 0.78, nyF + (fb.x - 0.5)*0.35) * smoothstep(-1400.0, -900.0, P.y + fb.x*300.0), 1.0 - midF);
+  snow = mix(snow, smoothstep(0.5, 0.66, nyF + (fb.x - 0.5)*0.3 + (fr.x - 0.5)*0.35) * smoothstep(-1400.0, -900.0, P.y + fb.x*300.0), 1.0 - midF);
   float glacier = 1.0 - smoothstep(-1260.0, -1100.0, P.y);
   vec3 rockA = vec3(0.035, 0.036, 0.042), rockB = vec3(0.10, 0.095, 0.09), rust = vec3(0.09, 0.058, 0.038);
   vec3 rock = mix(rockA, rockB, clamp(strata*0.65 + r1.x*0.45, 0.0, 1.0));
+  rock = mix(rock, mix(vec3(0.07, 0.065, 0.062), vec3(0.17, 0.15, 0.13), fr.x), (1.0 - midF)*0.85); // sunlit granite far away
   rock = mix(rock, rust, smoothstep(0.62, 0.9, m1.x)*0.35);
   vec3 snowC = vec3(0.86, 0.89, 0.94);
   if (glacier > 0.0) {
@@ -167,6 +218,7 @@ const SURFACE = /* glsl */`
   vec3 gRock = r1.yzw*vec3(0.12,0.32,0.12)*1.2 * midF + fb.yzw;
   vec3 gSnow = m1.yzw*0.045*1.4 * midF + fb.yzw*0.4;
   if (midF > 0.0) { vec4 rb = fbmd(P*0.55, 3); gRock += rb.yzw*0.55*0.55*midF; }
+  float mSh = mtnShadow(P, dot(Ng, uSunDir));
   float tAo = vAo; float pShadow = 1.0; float tRough = mix(0.93, 0.7, snow);
   vec3 tNw;
 #ifdef TEX
@@ -254,11 +306,14 @@ const SURFACE = /* glsl */`
       vec3 jn = normalize(tNw + (hash33(cell) - 0.5)*1.7);
       float g = pow(max(dot(reflect(-uSunDir, jn), V), 0.0), 120.0);
       float dm = smoothstep(0.3, 0.0, length(fract(q) - 0.5));
-      tEmit += uSunCol * g * dm * 55.0 * (1.0 - dist/30.0) * smoothstep(0.0, 0.25, dot(tNw, uSunDir)) * snow * pShadow;
+      tEmit += uSunCol * g * dm * 55.0 * (1.0 - dist/30.0) * smoothstep(0.0, 0.25, dot(tNw, uSunDir)) * snow * pShadow * mSh;
     }
   }
   // cool subsurface glow of snow in shade
-  tEmit += snow * vec3(0.004, 0.012, 0.034) * (1.0 - clamp(dot(tNw, uSunDir), 0.0, 1.0)) * tAo;
+  float shade = 1.0 - clamp(dot(tNw, uSunDir), 0.0, 1.0) * mSh;
+  tEmit += snow * vec3(0.004, 0.012, 0.034) * shade * tAo;
+  // cold slate-blue skylight filling the needle's shadow (keeps the relief readable, never black)
+  tEmit += snow * vec3(0.010, 0.022, 0.052) * (1.0 - mSh) * (0.45 + 0.55*tAo) * (0.6 + 0.4*clamp(tNw.y, 0.0, 1.0));
   diffuseColor.rgb *= alb;
 `;
 
@@ -279,8 +334,8 @@ export function makeTerrainMaterial(detail = 1, pom = false, band = false) {
       .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = tRough;')
       .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n normal = normalize((viewMatrix*vec4(tNw,0.0)).xyz);')
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += tEmit;')
-      .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n reflectedLight.directDiffuse *= pShadow; reflectedLight.directSpecular *= pShadow; reflectedLight.indirectDiffuse *= tAo; reflectedLight.indirectSpecular *= tAo;')
-      .replace('#include <fog_fragment>', 'gl_FragColor.rgb = applyHaze(gl_FragColor.rgb, vWPos);\n if (uDbg > 0.5) { gl_FragColor.rgb = uDbg < 1.5 ? alb : uDbg < 2.5 ? tNw*0.5+0.5 : uDbg < 3.5 ? vec3(tAo) : uDbg < 4.5 ? vec3(pShadow) : vec3(fract(vWPos.y*5.0)); }');
+      .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n reflectedLight.directDiffuse *= pShadow*mSh; reflectedLight.directSpecular *= pShadow*mSh; vec3 aoT = tAo*mix(vec3(0.62, 0.76, 1.05), vec3(1.0), tAo*tAo); reflectedLight.indirectDiffuse *= aoT; reflectedLight.indirectSpecular *= aoT;')
+      .replace('#include <fog_fragment>', 'gl_FragColor.rgb = applyHaze(gl_FragColor.rgb, vWPos);\n if (uDbg > 0.5) { gl_FragColor.rgb = uDbg < 1.5 ? alb : uDbg < 2.5 ? tNw*0.5+0.5 : uDbg < 3.5 ? vec3(tAo) : uDbg < 4.5 ? vec3(pShadow) : uDbg < 5.5 ? vec3(mSh) : vec3(fract(vWPos.y*5.0)); }');
   };
   m.customProgramCacheKey = () => 'arete-terrain-' + detail + (pom ? 'p' : '') + (band ? 'b' : '');
   return m;
@@ -292,10 +347,57 @@ export function hazeProp(m) {
     Object.assign(sh.uniforms, shared);
     sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWPos2;')
       .replace('#include <fog_vertex>', '#include <fog_vertex>\n vWPos2 = (modelMatrix*vec4(transformed,1.0)).xyz;');
-    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vWPos2; uniform vec3 uSunDir; uniform vec3 uHazeCol; uniform vec3 uHazeSun; uniform float uHazeA; uniform float uHazeB;\n' + PANO_GLSL + HAZE_GLSL)
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vWPos2; uniform vec3 uSunDir; uniform vec3 uHazeCol; uniform vec3 uHazeSun; uniform float uHazeA; uniform float uHazeB;\n' + PANO_GLSL + HAZE_GLSL + MTN_GLSL)
+      .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n { float mS = mtnShadow(vWPos2, 0.7); reflectedLight.directDiffuse *= mS; reflectedLight.directSpecular *= mS; }')
       .replace('#include <fog_fragment>', 'gl_FragColor.rgb = applyHaze(gl_FragColor.rgb, vWPos2);');
   };
   return m;
+}
+
+// first-person body: the whole climber sits in (or out of) the needle's shadow; uSelfLit is evaluated on the CPU
+export function selfLit(m) {
+  const prev = m.onBeforeCompile;
+  m.onBeforeCompile = (sh, r) => {
+    if (prev) prev(sh, r);
+    sh.uniforms.uSelfLit = shared.uSelfLit;
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uSelfLit;')
+      .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n reflectedLight.directDiffuse *= uSelfLit; reflectedLight.directSpecular *= uSelfLit; reflectedLight.indirectDiffuse *= mix(vec3(0.85, 0.92, 1.12), vec3(1.0), uSelfLit);');
+  };
+  m.customProgramCacheKey = () => 'selflit-' + m.type;
+  return m;
+}
+
+// Renders the sun-space height cascades once. Occluders = every mesh on layer 2 (flank ribbons, valley, peaks).
+export function bakeMountainShadow(renderer, scene, near, far) {
+  const mat = new THREE.ShaderMaterial({ side: THREE.DoubleSide, uniforms: { uSun: { value: SUN_DIR } },
+    vertexShader: 'varying vec3 vW; void main(){ vec4 w = modelMatrix*vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix*viewMatrix*w; }',
+    fragmentShader: 'uniform vec3 uSun; varying vec3 vW; void main(){ gl_FragColor = vec4((dot(vW, uSun) + 20000.0)/40000.0, 0.0, 0.0, 1.0); }' });
+  const prevOverride = scene.overrideMaterial, prevBg = scene.background, prevAuto = renderer.shadowMap.autoUpdate, prevTarget = renderer.getRenderTarget();
+  const prevClear = new THREE.Color(); renderer.getClearColor(prevClear); const prevAlpha = renderer.getClearAlpha();
+  scene.overrideMaterial = mat; scene.background = null; renderer.shadowMap.autoUpdate = false;
+  renderer.setClearColor(0x000000, 0);
+  const N = near.size;
+  const rt = new THREE.WebGLRenderTarget(N * 2, N, { type: THREE.FloatType, format: THREE.RedFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true, generateMipmaps: false });
+  const prevAutoClear = renderer.autoClear; renderer.autoClear = false;
+  renderer.setRenderTarget(rt); renderer.clear(true, true, false);
+  [near, far].forEach((c, k) => {
+    const cam = new THREE.OrthographicCamera(-c.half, c.half, c.half, -c.half, 1, 40000);
+    cam.position.copy(c.center).addScaledVector(SUN_DIR, 20000); cam.up.set(0, 1, 0); cam.lookAt(c.center);
+    cam.updateMatrixWorld(true); cam.updateProjectionMatrix();
+    cam.layers.set(2);
+    rt.viewport.set(k * N, 0, N, N); rt.scissor.set(k * N, 0, N, N); rt.scissorTest = true;
+    renderer.setRenderTarget(rt); renderer.render(scene, cam);
+    shared['uMtnMat' + k].value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+  });
+  rt.viewport.set(0, 0, N * 2, N); rt.scissor.set(0, 0, N * 2, N); rt.scissorTest = false;
+  renderer.autoClear = prevAutoClear;
+  shared.uMtnTex.value = rt.texture;
+  const out = rt;
+  shared.uMtnP.value.set(1, (near.half * 2) / N, (far.half * 2) / N, 0);
+  scene.overrideMaterial = prevOverride; scene.background = prevBg; renderer.shadowMap.autoUpdate = prevAuto; renderer.shadowMap.needsUpdate = true;
+  renderer.setClearColor(prevClear, prevAlpha); renderer.setRenderTarget(prevTarget);
+  mat.dispose();
+  return out;
 }
 
 export function makeSkyMaterial(withPano = true) {
