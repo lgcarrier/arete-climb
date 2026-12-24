@@ -1,11 +1,13 @@
 # ARÊTE
 
-A hyper-real, first-person alpine **knife-edge ridge climb** in the browser — from 3,850 m to the 4,478 m summit.
+A first-person alpine **knife-edge ridge climb** in the browser — from 3,850 m to the 4,478 m summit.
 Sunlit snow crest, sheer rock-and-snow drop-offs on both sides, a glacial basin far below and a ring of hazy peaks.
 
-It opens on a **live autopilot showcase** (the climber steps up the ridge, glancing at the crampons and out across the valley). Press a key, click or tap and you take over with a smooth camera handoff.
+It opens on a **live autopilot showcase** (the climber steps up the ridge, glancing at the crampons and out across the valley). Press a movement key, click or tap and you take over with a smooth camera handoff.
 
-**Play:** open `index.html` through any static server (e.g. GitHub Pages). No build step, no external requests — Three.js is vendored.
+Serve the repository over HTTP. Run `python3 -m http.server 8630 --bind 127.0.0.1` and open [the climb](http://127.0.0.1:8630/). All game assets and Three.js are local. No build step is required.
+
+The demo starts 40 m along the route. Use a movement key to take control and press `R` before the first belay to start at the base. Hold the axe while looking straight ahead to follow the placement. Drag or move the locked mouse to look around while staying anchored. Press `H` for an unobstructed view, including during the demo.
 
 ## Controls
 
@@ -20,24 +22,29 @@ It opens on a **live autopilot showcase** (the climber steps up the ridge, glanc
 | Restart from last belay | `R` | | |
 | Mute | `M` | | |
 
-Crosswind gusts push your balance: counter-lean, or plant the axe to anchor. Lean too far or step off the crest and you start sliding — plant the axe within ~2 s to self-arrest, or you fall back to the last belay (every ~100 m of ridge).
+Counter a crosswind by leaning into it or planting the axe. Lean too far or step off the crest and you start sliding — plant the axe within ~2 s to self-arrest, or you fall back to the last belay (every ~100 m of ridge).
 
-## Features
-- **Shading:** Three.js r169, WebGL 2, log depth, PCF soft shadows following the climber, sky-derived PMREM image lighting (blue shadows, metal reflections).
-- **Snow & rock:** `onBeforeCompile` MeshStandard shaders: multi-octave analytic-derivative micro normals (wind ripples, grain), sun-glint ice-crystal sparkles, cool subsurface tint, slope-based snow/rock blending with snow-filled ledges, glacier streaks and moraines.
-- **Air:** analytic height-fog aerial perspective with Rayleigh-style blue extinction; sky with sun disc, glare and wispy cirrus.
-- **Post:** one folded pass (quarter-res two-level bloom, edge frost on gusts/slips, slip vignette, ACES filmic, sRGB, dither). Quality tiers + DPR cap, automatic step-down, SwiftShader detection, WebGL-lost card.
-- **Body:** red Gore-Tex sleeve, insulated glove, green-shafted ice axe (pick, adze, spike) with plant/self-arrest animation; IK legs with orange mountaineering boots and 12-point crampons; carved footprints along the trail and stamped under your boots.
-- **World:** one analytic height function shared by the dense ridge ribbon (cm-scale on the crest), the valley and a 64 km peak ring; marker wands and a summit cross.
-- **Audio (100% synthesized Web Audio):** crampon crunch + crust crackle, wind bed and gust whistle, metallic axe thunk + snow spray, breathing tied to exertion and altitude, master compressor and a low-pass sweep on slips.
-- **Feel:** fixed 120 Hz simulation, spring head-bob per footstep, wind shake, spindrift and wind streaks.
+## Rendering and simulation
 
-## Structure
+- Three.js r169 renders the opaque terrain and climber before the distant sky. The sun casts soft shadows in a 16 m box that follows the player. The sky environment lights metal and shaded surfaces.
+- The crest streams six detailed 10 m sections around the player. Foot supports, the axe spike and the visible trench sample a common height field. A 120 Hz simulation drives balance, steps, gusts, recovery and impact events.
+- The granite ribs and glacier are geometry. The distant cirque combines the original panorama with a new generated landscape. Route distance runs from 0 to 620 m. The altimeter maps a 246 m rise in the scene to 3,850–4,478 m.
+- The hand holds a 65 cm axe at the head. The planted spike stays in world space as the shoulders turn. Boots have front points, rails and bindings. Ice spray, synthesized Web Audio and gamepad vibration share the impact event.
+- Quality adjusts automatically. Append `?q=high`, `?q=med` or `?q=low` to lock a tier.
+
+## Validation
+
+See the [visual review and test conditions](docs/revue-rendu.md). Run `node qa/contacts.mjs` with Node 22.15+ to compare terrain contacts and mesh seams. Browser checks use Chrome and Playwright installed separately and available to Node. With the server on port 8630, run
+
+```sh
+node qa/inputs.cjs
+node qa/traverse.cjs
+node qa/views.cjs local http://127.0.0.1:8630/ ridge,plant,shade,traverse,back,summit
+node qa/views.cjs local http://127.0.0.1:8630/ bench
+node qa/motion.cjs
 ```
-index.html  style.css
-src/   main.js world.js terrain.js shaders.js body.js effects.js post.js audio.js input.js hud.js noise.js
-vendor/three.module.min.js   (Three.js r169, MIT)
-```
+
+The last command needs FFmpeg with libx264 and produces a silent, fixed-step motion sample. Local test captures go in `output/playwright/`.
 
 ## License
 MIT — see LICENSE. Three.js is © three.js authors, MIT.

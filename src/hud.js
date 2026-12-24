@@ -26,6 +26,7 @@ export class Hud {
     this.wind.classList.toggle('strong', s.gust > 0.6);
     this.axe.classList.toggle('on', s.plant > 0.5);
     if (s.timer > 0) { const m = Math.floor(s.timer / 60), sec = Math.floor(s.timer % 60); const tx = m + ':' + String(sec).padStart(2, '0'); if (this._tx !== tx) { this._tx = tx; this.timerEl.textContent = tx; } }
+    else if (this._tx) { this._tx = this.timerEl.textContent = ''; }
     document.body.classList.toggle('auto', s.auto);
   }
 }
