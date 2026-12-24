@@ -5,6 +5,8 @@ export class Input {
     this.t = { fwd: false, left: false, right: false, axe: false }; this.touch = touch; this.sens = 0.0023;
     const keyOf = (e) => (e.key || '').toLowerCase();
     addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.key === 'Tab') return;
+      if (e.target.tagName === 'BUTTON' && ['Enter', ' '].includes(e.key)) return;
       if (e.repeat) { if (['Space', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault(); return; }
       const k = keyOf(e), c = e.code;
       this.down.add(c); this.down.add('k:' + k);
@@ -12,13 +14,19 @@ export class Input {
       this.emit('action');
       if (this.isMove()) this.emit('takeover');
       if (c === 'Space' || c === 'KeyE' || k === 'e') { this.plantEdge = true; this.emit('takeover'); }
-      if (['h', 'p', 'r', 'm'].includes(k)) this.emit('key', k);
+      if (['h', 'p', 'r', 'm', 'enter', 'escape'].includes(k)) this.emit('key', k);
     });
     addEventListener('keyup', (e) => { this.down.delete(e.code); this.down.delete('k:' + keyOf(e)); });
-    addEventListener('blur', () => { this.down.clear(); this.mouseHeld = false; this.t = { fwd: false, left: false, right: false, axe: false }; });
+    addEventListener('blur', () => this.clear());
     // mouse: pointer lock on first click, drag-look fallback, click = plant axe
     let drag = null;
+    canvas.addEventListener('contextmenu', (e) => { if (this.racing) e.preventDefault(); });
     canvas.addEventListener('mousedown', (e) => {
+      if (this.racing) {
+        if (e.button === 2) drag = { x:e.clientX, y:e.clientY, moved:0, first:true };
+        if (e.button === 0) { this.emit('action'); this.plantEdge = true; this.mouseHeld = true; }
+        return;
+      }
       if (e.button !== 0) return;
       this.emit('action');
       const locked = document.pointerLockElement === canvas;
@@ -38,6 +46,17 @@ export class Input {
     });
     // touch: drag anywhere that is not a pad to look
     const looks = new Map();
+    this.clear = (keepPush = false) => {
+      for (const key of this.down) {
+        if (!keepPush || !['KeyW', 'ArrowUp', 'k:z', 'k:w'].includes(key)) this.down.delete(key);
+      }
+      this.mouseHeld = this.plantEdge = false;
+      this.mx = this.my = 0;
+      drag = null;
+      looks.clear();
+      for (const k in this.t) this.t[k] = false;
+      document.querySelectorAll('[data-pad].on').forEach(el => el.classList.remove('on'));
+    };
     canvas.addEventListener('touchstart', (e) => {
       this.emit('action'); this.emit('takeover');
       for (const t of e.changedTouches) looks.set(t.identifier, { x: t.clientX, y: t.clientY });
@@ -57,6 +76,21 @@ export class Input {
       el.addEventListener('mousedown', on); el.addEventListener('mouseup', off); el.addEventListener('mouseleave', off);
     });
     this.gpPrev = [];
+    this.menuButtons = [];
+  }
+  // Keep the menu buttons responsive even while the simulation is paused.
+  pollMenu() {
+    for (const pad of navigator.getGamepads?.() || []) {
+      if (!pad || pad.mapping !== 'standard') continue;
+      const previous = this.menuButtons[pad.index] || 0;
+      const buttons = (pad.buttons[9]?.pressed ? 1 : 0) |
+        (pad.buttons[8]?.pressed ? 2 : 0) | (pad.buttons[3]?.pressed ? 4 : 0);
+      this.menuButtons[pad.index] = buttons;
+      const down = buttons & ~previous;
+      if (down & 1) this.emit('key', 'start');
+      else if (down & 2) this.emit('key', 'back');
+      else if ((down & 4) && this.racing) this.emit('key', 'r');
+    }
   }
   on(ev, fn) { (this.handlers[ev] ||= []).push(fn); }
   emit(ev, a) { (this.handlers[ev] || []).forEach((f) => f(a)); }

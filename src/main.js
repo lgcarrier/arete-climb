@@ -9,6 +9,10 @@ import { Weather } from './effects.js';
 import { Post } from './post.js';
 import { AlpineAudio } from './audio.js';
 import { Input } from './input.js';
+import { START, terrainAt } from './course.js';
+import { newRace, notify, updateWind, resolvePlant, balanceRush, recoverRush, checkRace, IMPACT } from './rush.js';
+import { buildRushMarkers } from './rush-markers.js';
+import { RaceUI } from './rush-ui.js';
 import { Hud } from './hud.js';
 import { clamp, lerp, smooth } from './noise.js';
 
@@ -75,10 +79,11 @@ sc.updateProjectionMatrix();
 sun.shadow.bias = -0.00006; sun.shadow.normalBias = 0.005;
 scene.add(sun, sun.target);
 
-const START_S = 40;
+const START_S = START;
 const audio = new AlpineAudio();
 const world = buildWorld(scene, tier.name);
 const inShade = buildGranite(scene);
+const markers = buildRushMarkers(scene);
 let shadeClock = 0, sunlit = 1;
 let texReady = false;
 const body = new Body(scene, camera);
@@ -104,7 +109,7 @@ addEventListener('resize', resize);
 
 // ---------- game state ----------
 const G = {
-  mode: 'auto', t: 0, s: START_S, lat: 0, latV: 0, b: 0, bV: 0,
+  mode: 'auto', rush: null, t: 0, s: START_S, lat: 0, latV: 0, b: 0, bV: 0,
   state: 'walk', stepping: false, stepT: 0, stepS0: 0, stepDur: 0.62, stepLen: 0.5, foot: 0, phase: 0,
   plant: 0, plantTarget: 0, plantHold: 0, swing: 0, axeCD: 0,
   wind: { base: 0.15, str: 0, dir: 1, t: 0, dur: 0, peak: 0, next: 4.5 },
@@ -160,31 +165,107 @@ function director(t) {
 }
 let lookOverride = null; // test hook
 
+const ui = new RaceUI(command, touch, audio.muted);
 function takeControl() {
-  if (G.mode === 'play') return;
+  if (G.mode !== 'auto' || ui.panel) return;
   G.mode = 'play'; G.handoff = 1; hud.title(false); audio.start(); hud.controls(touch);
+  ui.mode('play');
 }
 function setAutopilot(on) {
-  if (on) { G.mode = 'auto'; hud.title(true, true); } else takeControl();
+  if (on) {
+    if (document.pointerLockElement) document.exitPointerLock();
+    G.mode = 'auto'; G.hudOn = true;
+    hud.show(true); hud.title(true, true); ui.mode('auto');
+  }
+  else takeControl();
 }
-
-// ---------- events ----------
-input.on('action', () => { audio.start(); });
-input.on('takeover', () => takeControl());
-input.on('key', (k) => {
-  if (k === 'h') { G.hudOn = !G.hudOn; hud.show(G.hudOn); }
-  else if (k === 'p') setAutopilot(G.mode !== 'auto');
-  else if (k === 'r') { respawn(G.summitT >= 0 ? START_S : CHECKPOINTS[G.cp]); hud.toast(G.cp ? 'Belay ' + fmtAlt(altitudeAt(CHECKPOINTS[G.cp])) : 'Base of the ridge'); }
-  else if (k === 'm') hud.toast(audio.toggleMute() ? 'Sound off' : 'Sound on');
-});
+function startMode(mode) {
+  ui.close();
+  audio.setPaused(false);
+  input.clear(mode === 'rush' && G.mode === 'rush');
+  G.rush = mode === 'rush' ? newRace() : null;
+  respawn(START);
+  Object.assign(G, { t:0, timer:0, ex:0, handoff:0, lookYaw:0, lookPitch:G.rush ? 0.2 : 0.09,
+    hudOn:true, mode, wind:{base:0.15, str:0, dir:1, t:0, dur:0, peak:0, next:4.5} });
+  acc = 0;
+  last = performance.now();
+  lookOverride = null;
+  for (const key of ['uFade', 'uSlip', 'uFrost']) post.final.uniforms[key].value = 0;
+  input.racing = !!G.rush;
+  hud.show(true);
+  hud.title(mode === 'auto');
+  hud.controls(touch);
+  hud.toast('', 0);
+  ui.mode(mode);
+  audio.start();
+}
+function openPanel(panel) {
+  if (document.pointerLockElement) document.exitPointerLock();
+  input.clear();
+  if (G.rush) G.rush.paused = true;
+  audio.setPaused(true);
+  ui.open(panel, G);
+}
+function closePanel() {
+  if (G.rush) G.rush.paused = false;
+  input.clear();
+  last = performance.now();
+  acc = 0;
+  ui.close();
+  audio.setPaused(false);
+}
+function command(k) {
+  if (k === 'start') k = ui.panel ? 'resume' : G.mode === 'auto' || G.state === 'finish' ? 'rush' : 'pause';
+  if (k === 'back') {
+    if (!ui.panel && G.state !== 'finish') return;
+    k = G.mode === 'auto' ? 'resume' : 'menu';
+  }
+  if (k === 'mute' || k === 'm') {
+    const muted = audio.toggleMute();
+    ui.sound(muted);
+    if (!ui.panel && G.mode === 'play') hud.toast(muted ? 'Sound off' : 'Sound on');
+  } else if (k === 'rush' || (k === 'r' && G.rush)) startMode('rush');
+  else if (k === 'free') {
+    if (G.mode === 'auto' && !ui.panel) takeControl();
+    else startMode('play');
+  } else if (k === 'menu') startMode('auto');
+  else if (k === 'controls') openPanel('controls');
+  else if (k === 'enter' && (G.mode === 'auto' || G.state === 'finish') && !ui.panel) startMode('rush');
+  else if (k === 'resume' || k === 'escape' || k === 'pause' || k === 'p') {
+    if (ui.panel) closePanel();
+    else if (G.state === 'finish') startMode('auto');
+    else if (k === 'p' && !G.rush) setAutopilot(G.mode !== 'auto');
+    else if (G.mode !== 'auto') openPanel('pause');
+  } else if (!ui.panel && G.state !== 'finish') {
+    if (k === 'h') { G.hudOn = !G.hudOn; hud.show(G.hudOn); }
+    else if (k === 'r') {
+      respawn(G.summitT >= 0 ? START_S : CHECKPOINTS[G.cp]);
+      hud.toast(G.cp ? 'Belay ' + fmtAlt(altitudeAt(CHECKPOINTS[G.cp])) : 'Base of the ridge');
+    }
+  }
+}
+input.on('action', () => { if (!ui.panel && G.mode !== 'auto') audio.start(); });
+input.on('takeover', takeControl);
+input.on('key', command);
+function leaveRace() {
+  if (G.rush && !ui.panel && G.state !== 'finish') openPanel('pause');
+}
+addEventListener('blur', leaveRace);
+document.addEventListener('visibilitychange', () => { if (document.hidden) leaveRace(); });
 
 function fmtAlt(a) { return Math.round(a).toLocaleString('en-US') + ' m'; }
 
 function plantAxe() {
   if (G.axeCD > 0 || G.state === 'fall' || G.state === 'arrest') return;
   G.axeCD = 0.35; G.plantTarget = 1; G.plantHold = 0.9; G.swing = 1;
-  G.impact = 0.16;
-  G.followAxe = G.mode === 'play' && G.state === 'walk' &&
+  G.impact = IMPACT;
+  if (G.rush) {
+    G.rush.axeStart = G.timer;
+    G.rush.bufferedUntil = 0;
+    G.plantHold = 0.43;
+    G.axeCD = 0.64;
+  }
+  G.followAxe = G.mode !== 'auto' && G.state === 'walk' &&
     Math.abs(G.lookYaw) < 0.25 && G.lookPitch > -0.35 && G.lookPitch < 0.25;
   // Plant on the right bank beside the end of the current step. The contact
   // point stays fixed when turning the head, including during the hold.
@@ -193,21 +274,26 @@ function plantAxe() {
   G.anchor.set(x, heightAt(x, -s), -s);
   G.anchorLat = G.lat;
   if (G.state === 'slip' && G.slipT < 1.9) {
-    G.state = 'arrest'; G.arrestT = 0; G.arrestFrom = G.lat; hud.toast('Self-arrest!');
+    G.state = 'arrest'; G.arrestT = 0; G.arrestFrom = G.lat; if (G.rush) G.rush.saves++;
+    else hud.toast('Self-arrest!');
   }
 }
 
 // ---------- simulation ----------
 function sim(dt) {
+  if (ui.panel || G.state === 'finish') return;
   G.t += dt; G.axeCD = Math.max(0, G.axeCD - dt);
   const I = input.state();
   const auto = G.mode === 'auto';
-  // wind gusts
-  const W = G.wind; W.t += dt;
-  if (W.dur > 0) { const u = W.t / W.dur; W.str = u >= 1 ? 0 : W.peak * Math.pow(Math.sin(Math.PI * u), 1.4); if (u >= 1) { W.dur = 0; W.t = 0; W.next = 6 + Math.random() * 7; } }
-  else if (W.t > W.next) { W.t = 0; W.dur = 2.6 + Math.random() * 2.2; W.dir = Math.random() < 0.5 ? -1 : 1; W.peak = 0.75 + Math.random() * 0.6 + smooth(0, SUMMIT_S, G.s) * 0.35; }
+  const race = G.rush, W = G.wind;
+  if (race) {
+    updateWind(G, dt);
+  } else {
+    W.t += dt;
+    if (W.dur > 0) { const u = W.t / W.dur; W.str = u >= 1 ? 0 : W.peak * Math.pow(Math.sin(Math.PI * u), 1.4); if (u >= 1) { W.dur = 0; W.t = 0; W.next = 6 + Math.random() * 7; } }
+    else if (W.t > W.next) { W.t = 0; W.dur = 2.6 + Math.random() * 2.2; W.dir = Math.random() < 0.5 ? -1 : 1; W.peak = 0.75 + Math.random() * 0.6 + smooth(0, SUMMIT_S, G.s) * 0.35; }
+  }
   const windF = W.dir * (W.str + 0.06 * Math.sin(G.t * 0.7) * W.base);
-
   let fwd = I.fwd, steer = I.steer;
   if (auto) {
     fwd = G.state === 'walk' && G.summitT < 0;
@@ -215,10 +301,15 @@ function sim(dt) {
     // One deliberate placement during the downward glance of each tour.
     const shot = G.t % SHOT_T;
     if (shot >= 6.15 && shot < 6.15 + dt && !lookOverride) { plantAxe(); G.plantHold = 1.55; }
+  } else if (race) {
+    // Forgive taps just before the previous swing has fully recovered.
+    if (I.plant && (G.state === 'walk' || G.state === 'slip')) race.bufferedUntil = G.timer + 0.12;
+    if (G.timer <= race.bufferedUntil || (I.plantHeld && !G.plantTarget)) plantAxe();
   } else if (I.plant) plantAxe();
 
   // Run the sound, vibration and snow ejection from the same simulation tick.
   if (G.impact > 0 && (G.impact -= dt) <= 0) {
+    if (race) resolvePlant(G);
     const hard = G.state === 'arrest' ? 1.3 : 1;
     audio.axe(hard);
     weather.burst(G.anchor, 45, 1.45, 0.96);
@@ -233,31 +324,51 @@ function sim(dt) {
   const anchored = G.plant > 0.6;
 
   if (G.state === 'walk' || G.state === 'summit') {
-    // balance: inverted pendulum + wind + counter-lean
-    let acc = G.b * 0.75 + windF * 1.35 + steer * 2.3 - G.bV * 2.2;
-    if (anchored) acc = -G.b * 9 - G.bV * 6;
-    G.bV += acc * dt; G.b += G.bV * dt;
-    G.latV += ((G.b * 0.5 + steer * 0.18) - G.latV) * Math.min(1, dt * 4);
-    if (!anchored) G.lat += G.latV * dt;
-    if (auto) { G.b = clamp(G.b, -0.6, 0.6); G.lat = clamp(G.lat, -0.12, 0.12); } // the showcase never falls
-    const lim = crestW(G.s) + 0.32;
-    if (G.state === 'walk' && !auto && (Math.abs(G.b) > 1 || Math.abs(G.lat) > lim)) {
+    let unstable;
+    if (race) {
+      fwd = true;
+      unstable = balanceRush(G, I, dt, anchored);
+    } else {
+      // balance: inverted pendulum + wind + counter-lean
+      let acc = G.b * 0.75 + windF * 1.35 + steer * 2.3 - G.bV * 2.2;
+      if (anchored) acc = -G.b * 9 - G.bV * 6;
+      G.bV += acc * dt; G.b += G.bV * dt;
+      G.latV += ((G.b * 0.5 + steer * 0.18) - G.latV) * Math.min(1, dt * 4);
+      if (!anchored) G.lat += G.latV * dt;
+      if (auto) { G.b = clamp(G.b, -0.6, 0.6); G.lat = clamp(G.lat, -0.12, 0.12); } // the showcase never falls
+      const lim = crestW(G.s) + 0.32;
+      unstable = Math.abs(G.b) > 1 || Math.abs(G.lat) > lim;
+    }
+    if (G.state === 'walk' && !auto && unstable) {
       G.state = 'slip'; G.slipT = 0; G.slipDir = Math.sign(Math.abs(G.b) > 1 ? G.b : G.lat) || 1; G.stepping = false;
       audio.slide(G.slipDir);
-      hud.toast('Slipping — plant the axe!'); G.shake = 0.8;
+      if (race) {
+        race.slips++;
+        race.speed = race.momentum = race.boostUntil = G.axeCD = 0;
+        // No fractional stride can buy progress by repeatedly falling.
+        G.s = G.stepS0 = START + Math.floor((G.s - START + 1e-6) / G.stepLen) * G.stepLen;
+      } else hud.toast('Slipping — plant the axe!');
+      G.shake = 0.8;
     }
     // stepping
     if (G.state === 'walk' && !G.stepping && fwd && !G.plantTarget && !anchored && G.s < SUMMIT_S) {
       G.stepping = true; G.stepT = 0; G.stepS0 = G.s;
       const f = G.feet[G.foot]; G.swingFrom = { ...f };
-      G.stepDur = 0.6 + G.ex * 0.22 + smooth(0, SUMMIT_S, G.s) * 0.08;
+      if (race) {
+        G.stepDur = G.stepLen / race.speed;
+        race.landing = G.lat;
+      } else G.stepDur = 0.6 + G.ex * 0.22 + smooth(0, SUMMIT_S, G.s) * 0.08;
     }
     if (G.stepping) {
       const e0 = G.stepT; G.stepT = Math.min(1, G.stepT + dt / G.stepDur);
       const ease = (u) => u - Math.sin(2 * Math.PI * u) / (2 * Math.PI);
       G.s += G.stepLen * (ease(G.stepT) - ease(e0));
       G.phase = G.foot * 0.5 + G.stepT * 0.5;
-      const to = footAt(G.stepS0 + 0.12 + G.stepLen * 1.5, G.lat + (G.foot ? 0.13 : -0.13));
+      // Commit the landing before the sole touches down. Steering the last
+      // quarter of a stride can only affect the following foot.
+      if (race && G.stepT < 0.74) race.landing = G.lat + G.latV * G.stepDur * (1 - G.stepT);
+      const landing = (race ? race.landing : G.lat) + (G.foot ? 0.13 : -0.13);
+      const to = footAt(G.stepS0 + 0.12 + G.stepLen * 1.5, landing);
       const u = G.stepT, k = u * u * (3 - 2 * u);
       const f = G.feet[G.foot];
       f.x = lerp(G.swingFrom.x, to.x, k); f.z = lerp(G.swingFrom.z, to.z, k);
@@ -266,35 +377,52 @@ function sim(dt) {
       if (G.stepT >= 1) { // footfall
         f.y = to.y; f.pitch = to.pitch;
         G.stepping = false;
-        const surface = {};
-        ridgeH(f.x, f.z, surface);
-        audio.step(G.foot, surface.track);
-        G.bobV -= 0.55; G.rollKick += G.foot ? -0.012 : 0.012; G.b += (Math.random() - 0.5) * 0.06;
+        if (race) {
+          const surface = terrainAt(-f.z, landing);
+          audio.step(G.foot, 1 - surface.powder, surface.ice);
+        } else {
+          const surface = {};
+          ridgeH(f.x, f.z, surface);
+          audio.step(G.foot, surface.track);
+          G.b += (Math.random() - 0.5) * 0.06;
+        }
+        G.bobV -= 0.55; G.rollKick += G.foot ? -0.012 : 0.012;
         weather.burst(new THREE.Vector3(f.x, f.y + 0.02, f.z), 6, 0.5, 0.4);
-        G.foot ^= 1; G.ex = Math.min(1, G.ex + 0.035);
+        G.foot ^= 1; if (!race) G.ex = Math.min(1, G.ex + 0.035);
       }
     } else G.ex = Math.max(0, G.ex - dt * 0.05);
-    // checkpoints & summit
-    for (let i = CHECKPOINTS.length - 1; i > G.cp; i--) if (G.s >= CHECKPOINTS[i]) { G.cp = i; if (!auto) hud.toast('Belay ' + fmtAlt(altitudeAt(CHECKPOINTS[i]))); break; }
-    if (G.s >= SUMMIT_S - 0.3 && G.summitT < 0) { G.summitT = 0; G.state = 'summit'; hud.toast('Summit — ' + fmtAlt(SUMMIT_ALT), 6); }
-    if (G.summitT >= 0) G.summitT += dt;
-    if (auto && G.summitT > 9) respawn(START_S);
-    if (G.mode === 'play' && G.summitT < 0) G.timer += dt;
+    if (race) {
+      checkRace(G);
+      if (G.state === 'finish') {
+        if (document.pointerLockElement) document.exitPointerLock();
+        ui.finish(G);
+      }
+    } else {
+      // checkpoints & summit
+      for (let i = CHECKPOINTS.length - 1; i > G.cp; i--) if (G.s >= CHECKPOINTS[i]) { G.cp = i; if (!auto) hud.toast('Belay ' + fmtAlt(altitudeAt(CHECKPOINTS[i]))); break; }
+      if (G.s >= SUMMIT_S - 0.3 && G.summitT < 0) { G.summitT = 0; G.state = 'summit'; hud.toast('Summit — ' + fmtAlt(SUMMIT_ALT), 6); }
+      if (G.summitT >= 0) G.summitT += dt;
+      if (auto && G.summitT > 9) respawn(START_S);
+      if (G.mode === 'play' && G.summitT < 0) G.timer += dt;
+    }
   } else if (G.state === 'slip') {
     G.slipT += dt;
     G.lat += G.slipDir * (0.5 + G.slipT * 2.6) * dt;
     G.b = G.slipDir * (1 + G.slipT * 0.6);
     if (auto && G.slipT > 0.35) plantAxe();
-    if (G.slipT > 1.9) { G.state = 'fall'; G.fallT = 0; hud.toast('Fall. Back to the last belay.'); }
+    if (G.slipT > 1.9) { G.state = 'fall'; G.fallT = 0; if (!race) hud.toast('Fall. Back to the last belay.'); }
   } else if (G.state === 'arrest') {
     G.arrestT += dt; const u = smooth(0.35, 2.0, G.arrestT);
     G.lat = lerp(G.arrestFrom, 0, u); G.b = lerp(G.b, 0, 1 - Math.exp(-dt * 3)); G.bV = 0; G.plantTarget = u < 1 ? 1 : 0;
-    if (G.arrestT > 2.1) { G.state = 'walk'; G.b = 0; G.bV = 0; placeFeet(); }
+    if (G.arrestT > 2.1) {
+      G.state = 'walk'; G.b = G.bV = G.latV = 0; placeFeet();
+      if (race) notify(race, G.timer, 'Recovered');
+    }
   } else if (G.state === 'fall') {
     G.fallT += dt; G.lat += G.slipDir * 6 * dt;
-    if (G.fallT > 1.4) respawn(CHECKPOINTS[G.cp]);
+    if (G.fallT > 1.4) respawn(race ? recoverRush(G) : CHECKPOINTS[G.cp]);
   }
-  if (G.state !== 'walk' && G.state !== 'summit') { // feet follow the body while sliding
+  if (G.state !== 'walk' && G.state !== 'summit' && G.state !== 'finish') { // feet follow the body while sliding
     for (let k = 0; k < 2; k++) { const f = footAt(G.s + (k ? 0.25 : -0.25), G.lat + (k ? 0.12 : -0.12)); G.feet[k] = f; }
   }
   // look
@@ -318,7 +446,9 @@ function sim(dt) {
     }
   }
   if (auto || !G.plantTarget) G.followAxe = false;
-  G.glance = lerp(G.glance, G.followAxe ? 1 : 0, 1 - Math.exp(-dt * (G.followAxe ? 6 : 4)));
+  // A tap must leave the course in view. Settle into the brace only on a hold.
+  const lookAtAxe = G.followAxe && (!race || (I.plantHeld && G.timer - race.axeStart > 0.48));
+  G.glance = lerp(G.glance, lookAtAxe ? 1 : 0, 1 - Math.exp(-dt * (lookAtAxe ? 6 : 4)));
   G.yaw = bodyYaw + G.lookYaw;
   // camera bob spring
   G.bobV += (-G.bobY * 120 - G.bobV * 14) * dt; G.bobY += G.bobV * dt;
@@ -329,6 +459,9 @@ function sim(dt) {
 const tmp = new THREE.Vector3();
 function frame(dt) {
   const t = G.t;
+  shared.uRush.value = G.rush ? 1 : 0;
+  markers.group.visible = !!G.rush;
+  if (G.rush) markers.update(G.s, t, G.wind.dir, G.wind.str);
   const x = crestX(G.s) + trenchC(G.s) + G.lat, z = -G.s;
   const gT = Math.max(heightAt(x, z), (G.feet[0].y + G.feet[1].y) * 0.5 - 0.05);
   G.gY = G.gY == null || Math.abs(gT - G.gY) > 3 ? gT : G.gY + (gT - G.gY) * Math.min(1, dt * 5);
@@ -342,9 +475,11 @@ function frame(dt) {
   const shakeN = (G.shake + gust * 0.08) * 0.02;
   const pitch = lerp(G.lookPitch, -0.68, G.glance);
   const yaw = lerp(G.lookYaw, axeYaw(), G.glance);
+  // Frame the next gate on winding sections, including in portrait.
+  const ahead = G.rush ? pathYaw(G.s + 3.5) : pathYaw(G.s);
   camera.rotation.set(
     pitch + G.bobY * 0.05 + (Math.random() - 0.5) * shakeN,
-    pathYaw(G.s) + yaw + (Math.random() - 0.5) * shakeN,
+    ahead + yaw + (Math.random() - 0.5) * shakeN,
     -G.b * 0.2 + G.rollKick + (G.state === 'fall' ? -G.slipDir * G.fallT * 0.8 : 0) + Math.sin(t * 7.3) * gust * 0.004);
   sky.position.copy(camera.position);
   // sun + shadow box follow the climber
@@ -370,9 +505,10 @@ function frame(dt) {
   const fu = post.final.uniforms;
   fu.uFrost.value += ((gust * 0.45 + slipK * 0.6) - fu.uFrost.value) * Math.min(1, dt * 3);
   fu.uSlip.value += (slipK - fu.uSlip.value) * Math.min(1, dt * 6);
-  fu.uFade.value = Math.min(1, G.state === 'fall' && G.mode === 'play' ? smooth(0.4, 1.4, G.fallT) : Math.max(0, fu.uFade.value - dt * 1.5));
+  fu.uFade.value = Math.min(1, G.state === 'fall' && G.mode !== 'auto' ? smooth(0.4, 1.4, G.fallT) : Math.max(0, fu.uFade.value - dt * 1.5));
   audio.update({ gust, windSide: G.wind.dir * Math.cos(camera.rotation.y), exertion: G.ex,
     slip: slipK, altitude: smooth(0, SUMMIT_S, G.s), falling: G.state === 'fall' });
+  if (G.rush) ui.update(G);
   hud.update({ alt: altitudeAt(G.s), b: G.b, gust, windDir: G.wind.dir, plant: G.plant, auto: G.mode === 'auto', state: G.state, timer: G.timer, summit: G.summitT >= 0 });
 }
 
@@ -381,7 +517,8 @@ let last = performance.now(), acc = 0, frames = 0, ftAvg = 16, tierClock = 0;
 const STEP = 1 / 120;
 function loop(now) {
   requestAnimationFrame(loop);
-  if (!texReady) { last = now; return; }
+  if (document.hasFocus()) input.pollMenu();
+  if (!texReady || ui.panel) { last = now; return; }
   let dt = Math.max(0, Math.min(0.1, (now - last) / 1000)); last = Math.max(last, now); // rAF stamps can predate the last long task
   if (window.__areteFixedDt) dt = window.__areteFixedDt;
   acc += dt; let n = 0;

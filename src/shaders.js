@@ -1,6 +1,7 @@
 // Snow / ice / rock shading (photo-derived PBR + steep parallax occlusion with sun self-shadowing),
 // photographic panorama sky and aerial perspective.
 import * as THREE from 'three';
+import { FORKS } from './course.js';
 
 // Morning sun from behind the right shoulder. World space is Y up, -Z uphill.
 export const SUN_DIR = new THREE.Vector3(0.86, 0.58, 0.42).normalize();
@@ -21,6 +22,8 @@ export const shared = {
   uTile: { value: 1.25 },
   uDbg: { value: 0 },
   uPom: { value: 1 },
+  uRush: { value: 0 },
+  uForks: { value: FORKS.map(f => new THREE.Vector3(f.start, f.end, f.shelter)) },
   uCirque: { value: null },
   uSelfLit: { value: 1 },
   uSpike: { value: new THREE.Vector4() },
@@ -192,6 +195,19 @@ uniform float uHazeA; uniform float uHazeB; uniform float uTime; uniform float u
 uniform sampler2D uSnowAlb, uSnowORH, uGranAlb, uGranNor; uniform float uTile; uniform float uDbg; uniform float uPom; uniform vec4 uSpike; uniform vec3 uFeet[2];
 ` + NOISE_GLSL + PANO_GLSL + HAZE_GLSL + /* glsl */`
 float snowH(vec2 uv, vec2 gx, vec2 gy){ return textureGrad(uSnowORH, uv, gx, gy).b; }
+#ifdef POM
+varying vec4 vCourse;
+uniform vec3 uForks[${FORKS.length}];
+// Piecewise-linear stress field. A zero crossing kinks where the stress
+// gradient changes, giving broken faults without a repeating cell outline.
+float fault(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 corner = f.x > f.y ? vec2(1,0) : vec2(0,1);
+  vec3 w = vec3(1.0-max(f.x,f.y), abs(f.x-f.y), min(f.x,f.y));
+  vec3 h = vec3(hash12(i), hash12(i+corner), hash12(i+1.0));
+  return (dot(w,h)-0.5) / max(0.18,length(h.yz-h.xy));
+}
+#endif
 `;
 
 const SURFACE = /* glsl */`
@@ -236,7 +252,7 @@ const SURFACE = /* glsl */`
   if (midF > 0.0) { vec4 rb = fbmd(P*0.55, 3); gRock += rb.yzw*0.55*0.55*midF; }
 
   float tAo = vAo; float pShadow = 1.0; float tRough = mix(0.93, 0.7, snow);
-  vec3 tNw;
+  vec3 tNw, tEmit = vec3(0.0);
 #ifdef TEX
   // ---- photographic snow (planar XZ), steep POM + sun self-shadow near the camera ----
   vec3 T = normalize(vec3(1.0, 0.0, 0.0) - Ng*Ng.x);
@@ -247,6 +263,7 @@ const SURFACE = /* glsl */`
   float sDepth = 0.016 / uTile;
   float texF = 1.0 - smoothstep(40.0, 160.0, dist);
 #ifdef POM
+  sDepth *= 1.0-0.8*vCourse.x;
   float pomF = (1.0 - smoothstep(4.5, 12.0, dist)) * smoothstep(0.3, 0.7, snow) * uPom;
   if (pomF > 0.02) {
     vec3 Vt = vec3(dot(V, T), dot(V, Bt), dot(V, Ng));
@@ -340,6 +357,76 @@ const SURFACE = /* glsl */`
   snowC *= mix(vec3(1.0),vec3(0.72,0.82,0.85),ice);
   tRough = mix(max(tRough,0.75),0.43+0.13*orh.g,ice);
   tAo = mix(tAo,1.0,0.15);
+#ifdef POM
+  if (dot(vCourse.rgb,vec3(1.0)) > 0.0) {
+    // Soft, bright spindrift in the lee. The exposed boot track stays
+    // slightly darker and more reflective than the churned snow beside it.
+    vec2 face = P.xz + P.y*vec2(0.21,-0.43);
+    float drift = vnoise2(face*vec2(3.7,8.1) + orh2.b);
+    float s = -P.z, lat = 3.0*(vCourse.a-0.5), lee = 0.0;
+    for (int i=0; i<${FORKS.length}; ++i) {
+      vec3 f = uForks[i];
+      lee += f.z*smoothstep(f.x-1.0,f.x+1.0,s)*(1.0-smoothstep(f.y-1.0,f.y+1.0,s));
+    }
+    float dust = smoothstep(0.1,0.32,lat*lee) * vCourse.g * (0.55+0.45*drift);
+    snowC *= 1.0+vCourse.g*(0.06+0.31*ice)+0.1*dust;
+    snowC *= mix(vec3(1.0),vec3(0.49,0.64,0.72),vCourse.b*(0.76+0.24*drift));
+    tNw = normalize(mix(tNw,Ng,0.4*dust));
+    tRough = mix(tRough,0.94,vCourse.g);
+    tAo = mix(tAo,1.0,0.42*dust);
+    tEmit += vec3(0.125,0.122,0.12)*dust*tAo;
+
+    // Staggered crampon prints in sheltered powder. A soft raised edge
+    // breaks around the heel. The shallower scuffs wash out at a distance.
+    if (dust > 0.0) {
+      float stride = s*2.04 + 0.12*sin(s*2.3);
+      float toe = (fract(stride)-0.5)*3.22;
+      float side = mod(floor(stride),2.0)*2.0-1.0;
+      float trace = 0.57 + 0.067*sin(s*1.18) + side*(0.085+0.016*toe);
+      float dx = (abs(lat)-trace)/(0.068+0.011*toe);
+      float r = dx*dx + toe*toe + 0.44*(orh.b-0.5);
+      float print = dust*(1.0-smoothstep(0.62,1.35,r));
+      float rim = dust*(1.0-smoothstep(0.0,0.67,abs(r-0.95)));
+      tNw = normalize(tNw + vec3(-dx*sign(lat),0.0,0.56*toe)*rim*0.88);
+      float tread = smoothstep(0.15,0.87,cos(19.0*toe+2.3*abs(dx))) * (1.0-smoothstep(0.003,0.014,pwP));
+      snowC *= mix(vec3(1.0),vec3(0.49,0.61,0.73),print);
+      tAo *= 1.0-0.49*print;
+      pShadow *= 1.0-(0.38+0.19*tread)*print;
+    }
+
+    if (vCourse.r > 0.0) {
+      // Snow clings to high spots on the edges of the glaze. Vary the
+      // depth of trapped air under the surface independently of sunlight.
+      float milky = smoothstep(0.31,0.78,drift*0.57+orh2.b*0.28+orh.b*0.15);
+      float margin = 1.4*vCourse.r*(1.0-vCourse.r);
+      float glaze = smoothstep(0.04,0.89,vCourse.r+margin*(0.5-milky));
+      vec3 blue = mix(vec3(0.07,0.237,0.38),vec3(0.36,0.61,0.71),milky);
+      float frost = 0.0;
+      if (dist < 9.0) {
+        // Fine fissures lie below the wider fractures and shift under
+        // the surface as the view changes. Filter both at grazing angles.
+        vec2 q = mat2(0.8,-0.6,0.6,0.8)*face + vec2(orh.b,orh2.b)*0.022;
+        float rime = vnoise2(q*vec2(22.1,33.7));
+        float split = fault(q*vec2(2.8,4.9)) + 0.022*(rime-0.5);
+        float hair = fault((face-V.xz*0.032)*vec2(9.2,7.3));
+        float aaWidth = clamp(pwP*1.8,0.004,0.09);
+        float vis = (1.0-smoothstep(0.004,0.034,pwP))*(1.0-smoothstep(5.0,9.0,dist));
+        float lip = 1.0-smoothstep(0.001,0.006+aaWidth,abs(split));
+        float branch = (1.0-smoothstep(0.0,0.016+aaWidth,abs(hair)))*(1.0-smoothstep(0.025,0.22,abs(split)));
+        frost = vis * max(lip,branch*0.56) * (0.25+0.64*rime);
+        blue *= 1.0-0.55*vis*(1.0-smoothstep(0.0,0.052,abs(split+0.015)));
+        float crust = smoothstep(0.6,0.8,milky*0.48+rime*0.28+orh.b*0.24);
+        blue = mix(blue,vec3(0.68,0.88,0.94),max(frost,crust*vis*0.59));
+      }
+      snowC = mix(snowC,blue,glaze);
+      tNw = normalize(mix(tNw,Ng,glaze*(0.81-0.27*milky)));
+      tRough = mix(tRough,0.14+0.19*milky+0.15*frost,glaze);
+      float fresnel = pow(1.0-clamp(dot(tNw,V),0.0,1.0),4.0);
+      vec3 scatter = vec3(0.005,0.046,0.085) + vec3(0.12,0.27,0.38)*fresnel;
+      tEmit += (scatter + vec3(0.13,0.2,0.24)*frost)*glaze*tAo;
+    }
+  }
+#endif
   if (dist < 3.0) {
     vec3 delta = P - uSpike.xyz;
     float radius = length(delta.xz);
@@ -356,7 +443,6 @@ const SURFACE = /* glsl */`
 #endif
   vec3 alb = mix(rock, snowC, snow);
   // ---- sun-glint ice crystals ----
-  vec3 tEmit = vec3(0.0);
   // Submillimetre facets are anchored to the snow, and selected by the
   // half-vector. Reduce contrast as the footprint grows beyond a crystal.
   if (dist < 9.0 && snow > 0.5) {
@@ -389,13 +475,37 @@ export function makeTerrainMaterial(detail = 1, pom = false, band = false) {
   m.defines = {};
   m.shadowSide = THREE.DoubleSide;
   if (detail) m.defines.TEX = '';
-  if (pom) { m.defines.POM = ''; m.defines.BAND = ''; m.defines.USE_AAO = ''; }
+  if (pom) {
+    m.defines.POM = ''; m.defines.BAND = ''; m.defines.USE_AAO = '';
+    // The rest of the climb shares this shader without allocating a course buffer.
+    m.defaultAttributeValues = { aCourse: [0, 0, 0, 0] };
+  }
   if (band) { m.defines.BAND = ''; m.defines.USE_AAO = ''; }
   m.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, shared, { uDetail: { value: detail } });
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos; varying vec3 vWNorm; varying float vAo, vTrack;\n#ifdef USE_AAO\nattribute float aAo, aTrack;\n#endif')
-      .replace('#include <fog_vertex>', '#include <fog_vertex>\n vWPos = (modelMatrix*vec4(transformed,1.0)).xyz; vWNorm = normalize(mat3(modelMatrix)*objectNormal);\n#ifdef USE_AAO\n vAo = aAo; vTrack = aTrack;\n#else\n vAo = 1.0; vTrack = 0.0;\n#endif');
+      .replace('#include <common>', `#include <common>
+        varying vec3 vWPos, vWNorm;
+        varying float vAo, vTrack;
+        #ifdef USE_AAO
+          attribute float aAo, aTrack;
+        #endif
+        #ifdef POM
+          attribute vec4 aCourse;
+          uniform float uRush;
+          varying vec4 vCourse;
+        #endif`)
+      .replace('#include <fog_vertex>', `#include <fog_vertex>
+        vWPos = (modelMatrix*vec4(transformed,1.0)).xyz;
+        vWNorm = normalize(mat3(modelMatrix)*objectNormal);
+        #ifdef USE_AAO
+          vAo = aAo; vTrack = aTrack;
+        #else
+          vAo = 1.0; vTrack = 0.0;
+        #endif
+        #ifdef POM
+          vCourse = aCourse*uRush;
+        #endif`);
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', '#include <common>\n' + HEAD)
       .replace('#include <map_fragment>', SURFACE)

@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { heightAt, ridgeH, crestX, trenchC, crestW, SUMMIT_S, BELAYS, pathYaw } from './world.js';
 import { makeTerrainMaterial, hazeProp } from './shaders.js';
 import { smooth, lerp } from './noise.js';
+import { terrainAt, START, FINISH } from './course.js';
 
 export const RIBBON = { s0: -160, s1: 900, ds: 1.0, half: 60, maxD: 1400 };
 export const BAND = 3.6;          // half-width of the sculpted crest band (m)
@@ -22,6 +23,25 @@ function bandCols(fine) {
   return c.slice(1).reverse().map(d => -d).concat(c);
 }
 const COLS_FINE = bandCols(true), COLS_LO = bandCols(false);
+
+// Byte weights on the playable mesh. The first three channels come directly
+// from traction. Alpha maps the 3 m strip across the path, relative to the
+// trench, so that snow deposits and boot impressions follow its bends.
+function surfaceRow(weights, r, s) {
+  const cx = trenchC(s);
+  const blend = smooth(START, START + 2, s) * smooth(FINISH, FINISH - 2, s);
+  for (let c = 0; c < COLS_FINE.length; c++) {
+    const lat = COLS_FINE[c] - cx;
+    const j = (r * COLS_FINE.length + c) * 4;
+    weights[j + 3] = Math.round(255 * Math.min(1, Math.max(0, 0.5 + lat / 3)));
+    if (Math.abs(lat) > 1.48) continue;
+    const { ice, powder, packed } = terrainAt(s, lat);
+    const f = 255 * blend * smooth(1.48, 1.1, Math.abs(lat));
+    weights[j] = Math.round(f * ice);
+    weights[j + 1] = Math.round(f * powder);
+    weights[j + 2] = Math.round(f * packed);
+  }
+}
 
 // Loose ice chips and broken snow at the sides of the trench. Grow from a
 // vertex in the rendered mesh so even chips on steep walls stay attached.
@@ -104,6 +124,7 @@ function* bandChunkJob(s0, fine, mat, out, rail) {
   const count = nv + sk + (fine ? CHIPS * CHIP_VERTS : 0);
   const pos = new Float32Array(count * 3), nor = new Float32Array(count * 3);
   const ao = new Float32Array(count), track = new Float32Array(count);
+  const course = fine && s0 < FINISH && s0 + CHUNK > START && new Uint8Array(count * 4);
   const H = new Float32Array((nr + halo * 2) * nc);
   const sample = { track: 0 };
   for (let r = -halo; r < nr + halo; r++) {
@@ -123,6 +144,7 @@ function* bandChunkJob(s0, fine, mat, out, rail) {
   }
   for (let r = 0; r < nr; r++) {
     const s = s0 + r * ds, cx = crestX(s), dxds = (crestX(s + ds) - crestX(s - ds)) / (2 * ds);
+    if (course && s > START && s < FINISH) surfaceRow(course, r, s);
     for (let c = 0; c < nc; c++) {
       const i = r * nc + c, j = i + halo * nc;
       pos[i * 3] = cx + cols[c]; pos[i * 3 + 1] = H[j]; pos[i * 3 + 2] = -s;
@@ -157,6 +179,7 @@ function* bandChunkJob(s0, fine, mat, out, rail) {
     pos[k * 3 + 1] -= 0.45;
     ao[k] = ao[i] * 0.8;
     track[k] = track[i];
+    if (course) course.copyWithin(k * 4, i * 4, i * 4 + 4);
   }
   if (fine) {
     yield;
@@ -168,6 +191,8 @@ function* bandChunkJob(s0, fine, mat, out, rail) {
   g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
   g.setAttribute('aAo', new THREE.BufferAttribute(ao, 1));
   g.setAttribute('aTrack', new THREE.BufferAttribute(track, 1));
+  // Leave the loose chips snow-white even on the glassiest stretches.
+  if (course) g.setAttribute('aCourse', new THREE.BufferAttribute(course, 4, true));
   g.setIndex(bandIndex(nr, nc, fine));
   g.computeBoundingSphere(); g.computeBoundingBox();
   const m = new THREE.Mesh(g, mat); m.castShadow = true; m.receiveShadow = true;

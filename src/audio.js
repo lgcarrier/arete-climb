@@ -48,7 +48,7 @@ export class AlpineAudio {
   }
 
   start() {
-    if (!this.AC || document.hidden || !document.hasFocus()) return;
+    if (this.gamePaused || !this.AC || document.hidden || !document.hasFocus()) return;
     if (!this.ctx) {
       try { this.ctx = new this.AC({ latencyHint: 'interactive' }); }
       catch { this.AC = null; return; }
@@ -112,6 +112,16 @@ export class AlpineAudio {
     return !this.muted && !this.paused && this.ctx?.state === 'running';
   }
 
+  setPaused(value) {
+    this.gamePaused = value;
+    if (!this.ctx) return;
+    if (value) {
+      this.paused = true;
+      this.reset(true);
+      this.ctx.suspend().catch(() => {});
+    } else this.start();
+  }
+
   reset(immediate = false) {
     this.generation++;
     for (const key of this.active.keys()) this.stop(key, immediate);
@@ -164,10 +174,10 @@ export class AlpineAudio {
     source.start(0, offset, duration);
   }
 
-  step(foot, track) {
+  step(foot, track, ice = 0) {
     const index = track > 0.46 ? this.packed() : this.powder();
     this.play('boot', 'steps', index * CONTACT, CONTACT, 0.5 + 0.055 * Math.random(),
-      0.94 + 0.09 * Math.random(), foot ? 0.14 : -0.14);
+      0.94 + 0.09 * Math.random() + 0.16 * ice, foot ? 0.14 : -0.14);
   }
 
   slide(dir) {

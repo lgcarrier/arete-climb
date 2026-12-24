@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
-<title>ARÊTE — a knife-edge ridge climb</title>
+<title>ARÊTE — Ridge Rush &amp; Free Climb</title>
 <meta name="description" content="A first-person, hyper-real alpine knife-edge ridge climb in the browser. 3,850 m to the 4,478 m summit.">
 <meta name="theme-color" content="#0a2a66">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Cpath d=%22M2 28 L16 5 L30 28 Z%22 fill=%22%23e8eef8%22/%3E%3C/svg%3E">
@@ -15,11 +15,93 @@
 <body class="auto">
 <canvas id="c" aria-label="First-person view of a snowy knife-edge ridge"></canvas>
 
-<div id="title">
-  <h1>ARÊTE</h1>
-  <p class="hint key"><b>W</b> to climb &nbsp; · &nbsp; <b>Space</b> to plant axe</p>
-  <p class="hint tap">Tap to climb</p>
+<svg aria-hidden="true" class="symbols" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="peaks" viewBox="0 0 44 32"><path d="M1 29 18 2l7 11-3 5-4-7L7 29Zm14 0L29 7l14 22h-6l-8-13-8 13Z" fill="currentColor"/><path fill="#ff6536" d="m25 29 4-7 4 7Z"/></symbol>
+  <symbol id="flag" viewBox="0 0 24 24"><path fill="currentColor" d="M4 2h2v1c5-4 9 4 15 0v12c-6 4-10-4-15 0v7H4z"/></symbol>
+  <symbol id="sound" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9Z" fill="currentColor"/><path d="M16 8q3.5 4 0 8m3-11q6 7 0 14" stroke="currentColor" stroke-width="1.8" fill="none"/></symbol>
+  <symbol id="quiet" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9Z" fill="currentColor"/><path d="m16 9 6 6m0-6-6 6" stroke="currentColor" stroke-width="2"/></symbol>
+  <symbol id="keys" viewBox="0 0 24 24"><g stroke="currentColor" stroke-width="1.8" fill="none"><rect x="1.5" y="5" width="21" height="14" rx="2"/><path d="M5 9h2m2 0h2m2 0h2m2 0h2M5 12h2m2 0h2m2 0h2m2 0h2M8 15.3h8"/></g></symbol>
+  <symbol id="pause-icon" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4h4v16H6zm8 0h4v16h-4z"/></symbol>
+  <symbol id="restart-icon" viewBox="0 0 24 24"><path stroke="currentColor" stroke-width="2" fill="none" d="M4 4v6h6M4.2 10A8 8 0 1 1 5 16"/></symbol>
+  <symbol id="award" viewBox="0 0 32 36"><path fill="currentColor" d="M2 0h10l5 10-8 4zM20 0h10l-8 14-6-5Z"/><circle cx="16" cy="22" r="12.6" fill="none" stroke="currentColor" stroke-width="2.2"/><path fill="currentColor" d="m16 12 9 15H7z"/><path fill="#101e2a" d="m16 19 3 6h-6z"/></symbol>
+</svg>
+
+<section id="title" aria-label="Mode selection">
+  <div class="mast">
+    <div class="brand"><svg aria-hidden="true"><use href="#peaks"/></svg>ARÊTE</div>
+    <div class="tools">
+      <button class="tool" data-action="controls"><svg aria-hidden="true"><use href="#keys"/></svg>Controls</button>
+      <button class="tool" data-action="mute" aria-label="Mute sound"><svg aria-hidden="true"><use href="#sound"/></svg></button>
+    </div>
+  </div>
+  <div class="hero">
+    <div class="kicker"><i></i>01 &nbsp;/&nbsp; First Light <span>60 m</span></div>
+    <h1>Ridge Rush</h1>
+    <p>Reach the first belay in 1:10 for gold.</p>
+    <div id="menu-best" hidden></div>
+    <div class="actions">
+      <button id="start-rush" data-action="rush" class="primary"><svg aria-hidden="true"><use href="#flag"/></svg>Start run <kbd>Enter</kbd></button>
+      <button id="free-climb" data-action="free"><svg aria-hidden="true"><use href="#peaks"/></svg>Free Climb <kbd>W</kbd></button>
+    </div>
+  </div>
+</section>
+
+<div id="play-tools" class="tools" hidden>
+  <button class="tool" id="retry" data-action="rush" aria-label="Retry race (R)" title="Retry race (R)"><svg aria-hidden="true"><use href="#restart-icon"/></svg></button>
+  <button class="tool" data-action="pause" aria-label="Pause (Esc)" title="Pause (Esc)"><svg aria-hidden="true"><use href="#pause-icon"/></svg></button>
 </div>
+
+<div id="race" hidden>
+  <div class="clock"><div class="overline">First Light</div><div id="time"></div><div id="split"></div></div>
+  <div class="distance">
+    <div id="metres"></div>
+    <div class="line"><div id="covered"></div><b></b></div>
+    <svg aria-hidden="true"><use href="#flag"/></svg>
+  </div>
+  <div id="pace">
+    <span id="surface"></span>
+    <div class="line"><div id="momentum"></div></div>
+    <span id="speed"></span>
+  </div>
+  <svg id="line-guide" viewBox="0 0 180 66" aria-hidden="true">
+    <path d="M 22 59 A 75 75 0 0 1 158 59"/>
+    <path id="lee" d="M 90 16 A 75 75 0 0 1 158 59" pathLength="1"/>
+    <path class="centre" d="M 74 18 Q 90 14 106 18"/>
+    <path id="position" d="M 90 6 V 25"/>
+  </svg>
+  <div id="coach">
+    <strong id="cue"></strong><span id="advice"></span>
+    <div id="timing" hidden><i></i><b></b></div>
+  </div>
+</div>
+
+<section id="result" class="overlay" hidden aria-label="Race results">
+  <div class="sheet">
+    <div class="kicker"><i></i>First Light &nbsp;/&nbsp; Finish</div>
+    <h2><svg aria-hidden="true"><use href="#award"/></svg><span id="medal"></span></h2>
+    <div class="finish-row"><span id="final-time"></span><strong id="record"></strong></div>
+    <div class="run-stats"><strong id="clean" hidden>Clean climb</strong><span id="summary"></span></div>
+    <div id="comparison"></div>
+    <div id="targets"></div>
+    <div class="actions">
+      <button data-action="rush" class="primary"><svg aria-hidden="true"><use href="#restart-icon"/></svg>Retry <kbd>R</kbd></button>
+      <button data-action="menu">Main menu</button>
+    </div>
+  </div>
+</section>
+
+<dialog id="panel" class="overlay" aria-labelledby="panel-heading">
+  <div class="sheet">
+    <div class="kicker"><i></i><span id="panel-mode"></span></div>
+    <h2 id="panel-heading"></h2>
+    <div id="guide"></div>
+    <div class="actions">
+      <button class="primary" id="resume" data-action="resume">Resume</button>
+      <button data-action="mute" class="tool" aria-label="Mute sound"><svg aria-hidden="true"><use href="#sound"/></svg></button>
+      <button data-action="menu" id="leave">Main menu</button>
+    </div>
+  </div>
+</dialog>
 
 <div id="hud">
   <div id="alt">3,850 m <span>/ 4,478 m</span></div>
