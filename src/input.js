@@ -74,7 +74,10 @@ export class Input {
       if (!gp) continue;
       const dz = (v) => (Math.abs(v) < 0.16 ? 0 : Math.sign(v) * Math.pow((Math.abs(v) - 0.16) / 0.84, 1.6));
       const ax = gp.axes;
-      if (dz(ax[1]) < -0.3 || (gp.buttons[6] && gp.buttons[6].value > 0.3)) fwd = true;
+      if (dz(ax[1]) < -0.3 || (gp.buttons[6] && gp.buttons[6].value > 0.3)) {
+        fwd = true;
+        this.emit('takeover');
+      }
       steer += dz(ax[0]);
       lx -= dz(ax[2] || 0) * 0.035; ly -= dz(ax[3] || 0) * 0.025;
       const pb = !!((gp.buttons[0] && gp.buttons[0].pressed) || (gp.buttons[7] && gp.buttons[7].value > 0.5));

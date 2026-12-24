@@ -1,123 +1,210 @@
-// 100% synthesized Web Audio: wind bed + gust whistle, crampon crunch, axe thunk, breathing.
+// Local PCM banks. Each boot/axe occupies 0.5 s, a complete breath 2.5 s.
+// The last two seconds of ice.wav are a continuous crampon skid.
+const CONTACT = 0.5, BREATH = 2.5;
+
+function variations(first, count) {
+  const choices = Array.from({ length: count }, (_, i) => first + i);
+  let left = 0, last = -1;
+  return () => {
+    if (!left) left = count;
+    let i = Math.floor(Math.random() * left);
+    if (choices[i] === last) i = (i + 1) % count;
+    last = choices[i];
+    choices[i] = choices[--left];
+    choices[left] = last;
+    return last;
+  };
+}
+
+async function fetchBank(name) {
+  try {
+    const response = await fetch(new URL('../assets/audio/' + name + '.wav', import.meta.url));
+    if (!response.ok) throw Error(String(response.status));
+    return await response.arrayBuffer();
+  } catch (err) {
+    console.warn('Audio unavailable:', name, err);
+    return null;
+  }
+}
+
 export class AlpineAudio {
-  constructor() { this.ctx = null; this.muted = localStorage.getItem('arete-muted') === '1'; this.nextBreath = 0; }
+  constructor() {
+    this.ctx = null;
+    this.muted = false;
+    try { this.muted = localStorage.getItem('arete-muted') === '1'; } catch { /* Private browsing */ }
+    this.bank = {};
+    this.active = new Map();
+    this.nextBreath = 0;
+    this.generation = 0;
+    this.packed = variations(0, 8);
+    this.powder = variations(8, 6);
+    this.strike = variations(0, 4);
+    this.breath = variations(0, 3);
+    this.AC = window.AudioContext || window.webkitAudioContext;
+    if (this.AC) {
+      // Fetch during the demo, but leave the output device closed until interaction.
+      this.files = ['steps', 'ice', 'wind', 'breath'].map(name => [name, fetchBank(name)]);
+    }
+  }
+
   start() {
-    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
-    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
-    const ctx = this.ctx = new AC();
-    this.master = ctx.createGain(); this.master.gain.value = this.muted ? 0 : 0.9;
-    this.lpf = ctx.createBiquadFilter(); this.lpf.type = 'lowpass'; this.lpf.frequency.value = 18000; this.lpf.Q.value = 0.4;
-    const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4; comp.attack.value = 0.004; comp.release.value = 0.2;
-    this.master.connect(this.lpf).connect(comp).connect(ctx.destination);
-    // short open-air reverb (snow absorbs, little rock slap)
-    this.verb = ctx.createConvolver(); this.verb.buffer = this._impulse(0.7, 3.5);
-    this.verbSend = ctx.createGain(); this.verbSend.gain.value = 0.18; this.verbSend.connect(this.verb).connect(this.master);
-    // wind bed
-    const noise = this._noiseBuffer(4, true);
-    const src = ctx.createBufferSource(); src.buffer = noise; src.loop = true;
-    this.windLow = ctx.createBiquadFilter(); this.windLow.type = 'lowpass'; this.windLow.frequency.value = 420;
-    this.windBand = ctx.createBiquadFilter(); this.windBand.type = 'bandpass'; this.windBand.frequency.value = 700; this.windBand.Q.value = 0.9;
-    this.whistle = ctx.createBiquadFilter(); this.whistle.type = 'bandpass'; this.whistle.frequency.value = 1200; this.whistle.Q.value = 9;
-    this.gLow = ctx.createGain(); this.gBand = ctx.createGain(); this.gWh = ctx.createGain();
-    this.gLow.gain.value = 0.25; this.gBand.gain.value = 0.05; this.gWh.gain.value = 0.0;
-    src.connect(this.windLow).connect(this.gLow).connect(this.master);
-    src.connect(this.windBand).connect(this.gBand).connect(this.master);
-    src.connect(this.whistle).connect(this.gWh).connect(this.master);
-    src.start();
-    // pre-rendered one-shots
-    this.crunch = [0, 1, 2, 3, 4, 5].map((i) => this._crunch(i));
-    this.thunk = this._thunk();
-    this.spray = this._sprayBuf();
-    this.inhale = this._breath(0.9, 900); this.exhale = this._breath(1.1, 650);
-    document.addEventListener('visibilitychange', () => { if (!this.ctx) return; document.hidden ? this.ctx.suspend() : this.ctx.resume(); });
-  }
-  _noiseBuffer(sec, stereo) {
-    const ctx = this.ctx, b = ctx.createBuffer(stereo ? 2 : 1, ctx.sampleRate * sec, ctx.sampleRate);
-    for (let c = 0; c < b.numberOfChannels; c++) { const d = b.getChannelData(c); let p = 0; for (let i = 0; i < d.length; i++) { const w = Math.random() * 2 - 1; p = p * 0.6 + w * 0.4; d[i] = p; } }
-    return b;
-  }
-  _impulse(sec, decay) {
-    const ctx = this.ctx, n = ctx.sampleRate * sec, b = ctx.createBuffer(2, n, ctx.sampleRate);
-    for (let c = 0; c < 2; c++) { const d = b.getChannelData(c); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, decay); }
-    return b;
-  }
-  _crunch(seed) {
-    const ctx = this.ctx, sr = ctx.sampleRate, n = Math.floor(sr * 0.32), b = ctx.createBuffer(1, n, sr), d = b.getChannelData(0);
-    let r = seed * 9301 + 49297; const rnd = () => ((r = (r * 9301 + 49297) % 233280) / 233280);
-    // packed-snow compression: band-limited noise with a squeaky envelope
-    let lp = 0, lp2 = 0;
-    for (let i = 0; i < n; i++) {
-      const t = i / sr, env = Math.min(1, t / 0.012) * Math.exp(-t * 13);
-      const w = rnd() * 2 - 1; lp += (w - lp) * 0.35; lp2 += (lp - lp2) * 0.5;
-      d[i] = (lp - lp2 * 0.6) * env * 0.9;
+    if (!this.AC || document.hidden || !document.hasFocus()) return;
+    if (!this.ctx) {
+      try { this.ctx = new this.AC({ latencyHint: 'interactive' }); }
+      catch { this.AC = null; return; }
+
+      const ctx = this.ctx;
+      this.master = ctx.createGain();
+      this.master.gain.value = this.muted ? 0 : 0.85;
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -6;
+      limiter.knee.value = 3;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.002;
+      limiter.release.value = 0.14;
+      this.master.connect(limiter).connect(ctx.destination);
+
+      this.wind = ctx.createGain();
+      this.wind.gain.value = 0;
+      this.tone = ctx.createBiquadFilter();
+      this.tone.type = 'lowpass';
+      this.pan = ctx.createStereoPanner?.();
+      this.wind.connect(this.tone).connect(this.pan || this.master);
+      this.pan?.connect(this.master);
+
+      this.ready = {};
+      for (const [name, file] of this.files) {
+        this.ready[name] = file.then(bytes => bytes && ctx.decodeAudioData(bytes)).then(buffer => {
+          if (!buffer) return;
+          this.bank[name] = buffer;
+          if (name === 'wind') {
+            const source = ctx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = true;
+            source.connect(this.wind);
+            source.start();
+          }
+        }).catch(err => console.warn('Cannot decode:', name, err));
+      }
+      this.files = null;
+      ctx.addEventListener('statechange', () => {
+        if (ctx.state !== 'running') this.reset(true);
+      });
+      const pause = () => {
+        this.paused = true;
+        this.reset(true);
+        ctx.suspend().catch(() => {});
+      };
+      addEventListener('blur', pause);
+      addEventListener('focus', () => this.start());
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) pause();
+        else if (document.hasFocus()) this.start();
+      });
+      // Some mobile browsers only grant activation at the end of a gesture.
+      addEventListener('touchend', () => this.start(), { passive: true });
     }
-    // icy crust crackles + crampon point ticks
-    const clicks = 22 + Math.floor(rnd() * 14);
-    for (let k = 0; k < clicks; k++) {
-      const at = Math.floor((0.002 + Math.pow(rnd(), 1.6) * 0.17) * sr), len = Math.floor(sr * (0.001 + rnd() * 0.004)), amp = 0.25 + rnd() * 0.6, f = 2500 + rnd() * 5000;
-      for (let i = 0; i < len && at + i < n; i++) d[at + i] += Math.sin(i / sr * f * 6.283) * amp * Math.exp(-i / len * 4) * (rnd() * 0.6 + 0.4);
+    if (this.paused || this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+    this.paused = false;
+  }
+
+  get audible() {
+    return !this.muted && !this.paused && this.ctx?.state === 'running';
+  }
+
+  reset(immediate = false) {
+    this.generation++;
+    for (const key of this.active.keys()) this.stop(key, immediate);
+    this.nextBreath = (this.ctx?.currentTime || 0) + 0.55;
+  }
+
+  stop(key, immediate = false) {
+    const voice = this.active.get(key);
+    if (!voice) return;
+    const t = this.ctx.currentTime;
+    // The audio clock freezes on suspension, so a delayed stop would leak
+    // part of the old hit on resume.
+    if (immediate) voice.source.disconnect();
+    else voice.level.gain.setTargetAtTime(0, t, 0.006);
+    voice.source.stop(immediate ? t : t + 0.03);
+    this.active.delete(key);
+  }
+
+  play(key, bank, offset, duration, gain, rate, pan = 0) {
+    if (!this.audible) return;
+    const buffer = this.bank[bank];
+    if (!buffer) {
+      // A first contact can coincide with decode. Never replay stale hits on
+      // a slow connection, after restart, or after returning to the tab.
+      const at = performance.now(), generation = this.generation;
+      this.ready[bank].then(() => {
+        if (this.bank[bank] && this.generation === generation && performance.now() - at < 90) {
+          this.play(key, bank, offset, duration, gain, rate, pan);
+        }
+      });
+      return;
     }
-    // metallic crampon bite
-    for (let i = 0; i < sr * 0.05; i++) { const t = i / sr; d[i] += (Math.sin(t * 6200) * 0.12 + Math.sin(t * 9300) * 0.06) * Math.exp(-t * 90); }
-    // body thump
-    for (let i = 0; i < sr * 0.12; i++) { const t = i / sr; d[i] += Math.sin(t * 2 * Math.PI * 70 * (1 - t * 2)) * 0.5 * Math.exp(-t * 35); }
-    return b;
+    this.stop(key);
+    const ctx = this.ctx, source = ctx.createBufferSource(), level = ctx.createGain();
+    source.buffer = buffer;
+    source.playbackRate.value = rate;
+    level.gain.value = gain;
+    source.connect(level);
+    const stereo = pan && ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    if (stereo) stereo.pan.value = pan;
+    level.connect(stereo || this.master);
+    stereo?.connect(this.master);
+    this.active.set(key, { source, level });
+    source.onended = () => {
+      source.disconnect();
+      level.disconnect();
+      stereo?.disconnect();
+      if (this.active.get(key)?.source === source) this.active.delete(key);
+    };
+    source.start(0, offset, duration);
   }
-  _thunk() {
-    const ctx = this.ctx, sr = ctx.sampleRate, n = Math.floor(sr * 0.9), b = ctx.createBuffer(1, n, sr), d = b.getChannelData(0);
-    const parts = [[620, 1, 9], [1711, 0.5, 14], [3350, 0.3, 22], [5230, 0.18, 30], [7400, 0.1, 40]];
-    for (let i = 0; i < n; i++) {
-      const t = i / sr; let v = 0;
-      for (const [f, a, k] of parts) v += Math.sin(t * f * 6.283) * a * Math.exp(-t * k);
-      v *= 0.35; v += (Math.random() * 2 - 1) * Math.exp(-t * 60) * 0.7; // impact transient
-      v += Math.sin(t * 2 * Math.PI * 95) * Math.exp(-t * 28) * 0.6; // body
-      d[i] = v;
-    }
-    return b;
+
+  step(foot, track) {
+    const index = track > 0.46 ? this.packed() : this.powder();
+    this.play('boot', 'steps', index * CONTACT, CONTACT, 0.5 + 0.055 * Math.random(),
+      0.94 + 0.09 * Math.random(), foot ? 0.14 : -0.14);
   }
-  _sprayBuf() {
-    const ctx = this.ctx, sr = ctx.sampleRate, n = Math.floor(sr * 0.5), b = ctx.createBuffer(1, n, sr), d = b.getChannelData(0); let lp = 0;
-    for (let i = 0; i < n; i++) { const t = i / sr; lp += ((Math.random() * 2 - 1) - lp) * 0.6; d[i] = lp * Math.exp(-t * 7) * Math.min(1, t / 0.02) * 0.6; }
-    return b;
+
+  slide(dir) {
+    this.play('slide', 'ice', 2, 2, 0.54, 1, dir * 0.22);
   }
-  _breath(sec, f) {
-    const ctx = this.ctx, sr = ctx.sampleRate, n = Math.floor(sr * sec), b = ctx.createBuffer(1, n, sr), d = b.getChannelData(0);
-    let lp = 0, bp = 0;
-    for (let i = 0; i < n; i++) { const t = i / n; lp += ((Math.random() * 2 - 1) - lp) * (f / sr * 6.283); bp = lp - bp * 0.0; d[i] = lp * Math.pow(Math.sin(Math.PI * t), 1.6) * 1.6; }
-    return b;
+
+  axe(hard = 1) {
+    this.stop('slide');
+    this.play('axe', 'ice', this.strike() * CONTACT, CONTACT, 0.64 * hard,
+      0.87 + Math.random() * 0.08, 0.22);
   }
-  _play(buf, { gain = 1, rate = 1, verb = 0.2, pan = 0 } = {}) {
-    if (!this.ctx || this.muted) return;
-    const s = this.ctx.createBufferSource(); s.buffer = buf; s.playbackRate.value = rate;
-    const g = this.ctx.createGain(); g.gain.value = gain;
-    const p = this.ctx.createStereoPanner ? this.ctx.createStereoPanner() : null;
-    if (p) { p.pan.value = pan; s.connect(g).connect(p).connect(this.master); } else s.connect(g).connect(this.master);
-    if (verb > 0) { const v = this.ctx.createGain(); v.gain.value = verb; g.connect(v).connect(this.verbSend); }
-    s.start();
-  }
-  step(foot, hard = 1) { if (!this.crunch) return; this._play(this.crunch[(Math.random() * 6) | 0], { gain: (0.55 + Math.random() * 0.15) * hard, rate: 0.92 + Math.random() * 0.16, pan: foot ? 0.18 : -0.18 }); }
-  axe(hard = 1) { this._play(this.thunk, { gain: 0.7 * hard, rate: 0.95 + Math.random() * 0.1, verb: 0.5, pan: 0.3 }); this._play(this.spray, { gain: 0.5 * hard, rate: 0.9 + Math.random() * 0.2, pan: 0.3 }); }
-  update(dt, { wind = 0, gust = 0, exertion = 0, slip = 0, altitude = 0 }) {
-    if (!this.ctx) return;
-    const t = this.ctx.currentTime, k = 0.12;
-    this.gLow.gain.setTargetAtTime(0.22 + wind * 0.4, t, k);
-    this.gBand.gain.setTargetAtTime(0.03 + gust * 0.28, t, k);
-    this.windBand.frequency.setTargetAtTime(520 + gust * 900, t, k);
-    this.gWh.gain.setTargetAtTime(gust * gust * 0.16, t, 0.2);
-    this.whistle.frequency.setTargetAtTime(950 + gust * 900 + Math.sin(t * 1.7) * 120, t, 0.3);
-    this.lpf.frequency.setTargetAtTime(slip > 0 ? 700 + (1 - slip) * 3000 : 18000, t, slip > 0 ? 0.05 : 0.4);
-    // breathing: faster and louder with exertion and thin air
-    const rate = 0.28 + exertion * 0.35 + altitude * 0.12; // breaths per second
-    if (t > this.nextBreath && !this.muted) {
-      const g = 0.05 + exertion * 0.16;
-      this._play(this.inhale, { gain: g * 0.8, rate: 1.0 + exertion * 0.25, verb: 0.05 });
-      setTimeout(() => this._play(this.exhale, { gain: g, rate: 0.95 + exertion * 0.2, verb: 0.05 }), (0.45 / Math.max(0.6, rate * 2)) * 1000 + 250);
-      this.nextBreath = t + 1 / rate;
+
+  update({ gust, windSide, exertion, slip, altitude, falling }) {
+    if (!this.audible) return;
+    const t = this.ctx.currentTime, pressure = Math.min(1, gust / 1.7);
+    // The arrow shows travel; the wind is louder on the upwind ear. Keep
+    // the sudden change of timbre during a fall off the contact channel.
+    this.wind.gain.setTargetAtTime(0.16 + pressure * 0.29 + (falling ? 0.14 : 0), t, 0.13);
+    this.tone.frequency.setTargetAtTime((1700 + 4700 * pressure) * (1 - 0.68 * slip), t, 0.12);
+    this.pan?.pan.setTargetAtTime(-windSide * pressure * 0.38, t, 0.14);
+
+    if (this.bank.breath && !slip && t >= this.nextBreath) {
+      // One sample contains both phases. Keep a quiet interval even at the summit.
+      const effort = 0.8 * exertion + 0.2 * altitude;
+      const rate = 0.94 + 0.26 * effort;
+      this.play('breath', 'breath', this.breath() * BREATH, BREATH, 0.068 + effort * 0.14, rate);
+      this.nextBreath = t + BREATH / rate + 1.22 - 1.05 * effort;
     }
   }
+
   toggleMute() {
-    this.muted = !this.muted; localStorage.setItem('arete-muted', this.muted ? '1' : '0');
-    if (this.master) this.master.gain.setTargetAtTime(this.muted ? 0 : 0.9, this.ctx.currentTime, 0.05);
+    this.muted = !this.muted;
+    try { localStorage.setItem('arete-muted', this.muted ? '1' : '0'); } catch { /* Session only */ }
+    if (this.master) {
+      this.reset();
+      this.master.gain.setTargetAtTime(this.muted ? 0 : 0.85, this.ctx.currentTime, 0.012);
+    }
     return this.muted;
   }
 }

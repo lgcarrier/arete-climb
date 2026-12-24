@@ -1,6 +1,6 @@
 // ARÊTE — first-person knife-edge ridge climb. Fixed 120 Hz simulation, spring camera, autopilot showcase.
 import * as THREE from 'three';
-import { heightAt, crestX, crestW, BELAYS as CHECKPOINTS, pathYaw, altitudeAt, trenchC, SUMMIT_S, SUMMIT_ALT } from './world.js';
+import { heightAt, ridgeH, crestX, crestW, BELAYS as CHECKPOINTS, pathYaw, altitudeAt, trenchC, SUMMIT_S, SUMMIT_ALT } from './world.js';
 import { buildWorld } from './terrain.js';
 import { makeSkyMaterial, shared, SUN_DIR, loadTextures } from './shaders.js';
 import { buildGranite } from './granite.js';
@@ -76,6 +76,7 @@ sun.shadow.bias = -0.00006; sun.shadow.normalBias = 0.005;
 scene.add(sun, sun.target);
 
 const START_S = 40;
+const audio = new AlpineAudio();
 const world = buildWorld(scene, tier.name);
 const inShade = buildGranite(scene);
 let shadeClock = 0, sunlit = 1;
@@ -88,7 +89,6 @@ Promise.all([loadTextures(renderer), body.ready]).then(() => { texReady = true; 
 });
 const weather = new Weather(scene, tier === TIERS.low ? 320 : 900);
 const post = new Post(renderer, tier);
-const audio = new AlpineAudio();
 resize();
 const input = new Input(canvas, touch);
 
@@ -130,6 +130,7 @@ function placeFeet() {
   G.foot = 0; G.stepping = false;
 }
 function respawn(s) {
+  audio.reset();
   const fresh = G.summitT >= 0;
   shadeClock = 0;
   Object.assign(G, {
@@ -199,8 +200,8 @@ function plantAxe() {
 // ---------- simulation ----------
 function sim(dt) {
   G.t += dt; G.axeCD = Math.max(0, G.axeCD - dt);
-  const auto = G.mode === 'auto';
   const I = input.state();
+  const auto = G.mode === 'auto';
   // wind gusts
   const W = G.wind; W.t += dt;
   if (W.dur > 0) { const u = W.t / W.dur; W.str = u >= 1 ? 0 : W.peak * Math.pow(Math.sin(Math.PI * u), 1.4); if (u >= 1) { W.dur = 0; W.t = 0; W.next = 6 + Math.random() * 7; } }
@@ -242,6 +243,7 @@ function sim(dt) {
     const lim = crestW(G.s) + 0.32;
     if (G.state === 'walk' && !auto && (Math.abs(G.b) > 1 || Math.abs(G.lat) > lim)) {
       G.state = 'slip'; G.slipT = 0; G.slipDir = Math.sign(Math.abs(G.b) > 1 ? G.b : G.lat) || 1; G.stepping = false;
+      audio.slide(G.slipDir);
       hud.toast('Slipping — plant the axe!'); G.shake = 0.8;
     }
     // stepping
@@ -263,7 +265,10 @@ function sim(dt) {
       f.pitch = lerp(G.swingFrom.pitch, to.pitch, k) - Math.sin(Math.PI * 2 * u) * 0.17;
       if (G.stepT >= 1) { // footfall
         f.y = to.y; f.pitch = to.pitch;
-        G.stepping = false; audio.step(G.foot, 1);
+        G.stepping = false;
+        const surface = {};
+        ridgeH(f.x, f.z, surface);
+        audio.step(G.foot, surface.track);
         G.bobV -= 0.55; G.rollKick += G.foot ? -0.012 : 0.012; G.b += (Math.random() - 0.5) * 0.06;
         weather.burst(new THREE.Vector3(f.x, f.y + 0.02, f.z), 6, 0.5, 0.4);
         G.foot ^= 1; G.ex = Math.min(1, G.ex + 0.035);
@@ -366,7 +371,8 @@ function frame(dt) {
   fu.uFrost.value += ((gust * 0.45 + slipK * 0.6) - fu.uFrost.value) * Math.min(1, dt * 3);
   fu.uSlip.value += (slipK - fu.uSlip.value) * Math.min(1, dt * 6);
   fu.uFade.value = Math.min(1, G.state === 'fall' && G.mode === 'play' ? smooth(0.4, 1.4, G.fallT) : Math.max(0, fu.uFade.value - dt * 1.5));
-  audio.update(dt, { wind: G.wind.base + gust * 0.5, gust, exertion: G.ex, slip: slipK, altitude: smooth(0, SUMMIT_S, G.s) });
+  audio.update({ gust, windSide: G.wind.dir * Math.cos(camera.rotation.y), exertion: G.ex,
+    slip: slipK, altitude: smooth(0, SUMMIT_S, G.s), falling: G.state === 'fall' });
   hud.update({ alt: altitudeAt(G.s), b: G.b, gust, windDir: G.wind.dir, plant: G.plant, auto: G.mode === 'auto', state: G.state, timer: G.timer, summit: G.summitT >= 0 });
 }
 

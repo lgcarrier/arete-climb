@@ -18,6 +18,16 @@ async function session(browser, touch) {
   await cdp.send('WebAudio.enable');
   // Tap the final compressor without changing the path to the destination.
   await page.addInitScript(() => {
+    // Count contacts at source start so the wind alone cannot pass the test.
+    window.contacts = [];
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (when, offset, duration) {
+      if (duration === 0.5) {
+        const { t, foot } = ARETE.G;
+        contacts.push({ t, foot, bank: this.buffer.duration, offset });
+      }
+      return start.apply(this, arguments);
+    };
     const connect = AudioNode.prototype.connect;
     AudioNode.prototype.connect = function (to, ...args) {
       if (to === this.context.destination) {
@@ -57,6 +67,7 @@ async function session(browser, touch) {
   const releasePad = () => cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   const prefix = touch ? 'touch' : 'keyboard';
   await capture(prefix + '-intro');
+  assert.equal(await page.evaluate(() => contacts.length), 0);
   const start = await page.evaluate(() => ARETE.G.s);
   if (touch) {
     await page.touchscreen.tap(190, 320);
@@ -78,6 +89,11 @@ async function session(browser, touch) {
   await page.waitForFunction(t => ARETE.G.t > t + 1.15, t);
   assert(await page.evaluate(s => ARETE.G.plant > 0.95 && ARETE.G.s === s, s));
   await capture(prefix + '-hold');
+  const hits = await page.evaluate(() => contacts);
+  const boots = hits.filter(hit => hit.bank === 7);
+  assert(boots.length >= 2 && boots.every((hit,i) => !i || hit.foot !== boots[i-1].foot));
+  assert.equal(hits.filter(hit => hit.bank === 4).length, 1);
+  report.captures[prefix + '-hold'].contacts = hits;
   assert.equal(audio, 'running');
   const hold = report.captures[prefix + '-hold'];
   assert(hold.pitch < -0.55 && hold.rms > 0 && hold.rms < 1);
@@ -91,6 +107,7 @@ async function session(browser, touch) {
     for (const value of ['1', '0']) {
       await page.keyboard.press('m');
       assert.equal(await page.evaluate(() => localStorage.getItem('arete-muted')), value);
+      await page.waitForFunction(muted => muted ? level() < 1e-5 : level() > 1e-4, value === '1');
     }
     await page.keyboard.press('r');
     await page.waitForFunction(() => ARETE.G.s === 0 && ARETE.G.state === 'walk' && ARETE.ready);

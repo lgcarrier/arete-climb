@@ -29,7 +29,8 @@ Counter a crosswind by leaning into it or planting the axe. Lean too far or step
 - Three.js r169 renders the opaque terrain and climber before the distant sky. The sun casts soft shadows in a 16 m box that follows the player. The sky environment lights metal and shaded surfaces.
 - The crest streams six detailed 10 m sections around the player. Foot supports, the axe spike and the visible trench sample a common height field. A 120 Hz simulation drives balance, steps, gusts, recovery and impact events.
 - The granite ribs and glacier are geometry. The distant cirque combines the original panorama with a new generated landscape. Route distance runs from 0 to 620 m. The altimeter maps a 246 m rise in the scene to 3,850–4,478 m.
-- The hand holds a 65 cm axe at the head. The planted spike stays in world space as the shoulders turn. Boots have front points, rails and bindings. Ice spray, synthesized Web Audio and gamepad vibration share the impact event.
+- The hand holds a 65 cm axe at the head. The planted spike stays in world space as the shoulders turn. Boots have front points, rails and bindings. Ice spray, sampled Web Audio and gamepad vibration share the impact event.
+- Footfalls use the snow track under the landing boot. Four local WAV files contain the boot, axe, skid, breathing and wind sounds. They were generated with Sound and edited for the game. Audio activates on interaction. See the [audio audit](docs/audit-audio.md) for the mix and test conditions.
 - Quality adjusts automatically. Append `?q=high`, `?q=med` or `?q=low` to lock a tier.
 
 ## Validation
@@ -38,6 +39,7 @@ See the [visual review and test conditions](docs/revue-rendu.md). Run `node qa/c
 
 ```sh
 node qa/inputs.cjs
+node qa/audio.cjs
 node qa/traverse.cjs
 node qa/views.cjs local http://127.0.0.1:8630/ ridge,plant,shade,traverse,back,summit
 node qa/views.cjs local http://127.0.0.1:8630/ bench
